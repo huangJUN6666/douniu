@@ -1,0 +1,52 @@
+# 推 tag 时自动构建混淆版并发布到 Releases。
+# 源码不需要公开也能用：把 workflow 放在公开仓库里，源码放私有仓库，
+# 或者在公开仓库里只保留这个 workflow + README。
+name: Build Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Grant execute permission
+        run: chmod +x gradlew || true
+
+      - name: Build release
+        run: ./gradlew assembleRelease --no-daemon
+
+      - name: Rename apk
+        run: |
+          mkdir -p out
+          cp app/build/outputs/apk/release/app-release.apk \
+             "out/DouNiu-${{ github.ref_name }}.apk"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DouNiu-apk
+          path: out/*.apk
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: out/*.apk
+          body: |
+            抖牛 ${{ github.ref_name }}
+            见 README 的更新说明。
