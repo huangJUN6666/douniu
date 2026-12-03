@@ -1,0 +1,16 @@
+# 构建产物
+build/
+app/build/
+.gradle/
+local.properties
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+# 本机配置
+.idea/
+.DS_Store
+captures/
+# 源码不公开：只发布 APK 时用（如果走闭源模式，把 app/src 也加进来）
+# app/src/
