@@ -1,15 +1,19 @@
 # 构建产物
 build/
+app/build/
 .gradle/
 *.apk
 *.aab
+*.ap_
 *.dex
+*.class
 
 # IDE / 本地配置
 .idea/
 *.iml
 local.properties
 .DS_Store
+captures/
 
 # 调试日志
 *.log
