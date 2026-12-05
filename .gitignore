@@ -1,4 +1,4 @@
-# 构建产物
+# ===== 构建产物 =====
 build/
 app/build/
 .gradle/
@@ -8,25 +8,39 @@ app/build/
 *.dex
 *.class
 
-# IDE / 本地配置
+# ===== 签名密钥（绝不提交）=====
+keystore/
+*.jks
+*.keystore
+*.p12
+signing.properties
+
+# ===== IDE / 本地配置 =====
 .idea/
 *.iml
 local.properties
 .DS_Store
 captures/
 
-# 调试日志
+# ===== 调试与临时产物 =====
 *.log
+*.tmp
+*.bak
+*.xml
+*.txt
+*.mp4
+*.webp
+*.heic
+release/
+snapshots/
+backups/
+
+# 白名单：构建脚本与清单需要 xml
+!app/src/main/**/*.xml
+!app/src/main/AndroidManifest.xml
 
 # 截图（README 用的图放 docs/ 才提交）
 *.png
 *.jpg
 *.jpeg
 !docs/**/*.png
-
-# 备份
-backups/
-
-# 临时文件
-*.tmp
-*.bak
