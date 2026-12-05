@@ -1,7 +1,4 @@
-# 推 tag 时自动构建混淆版并发布到 Releases。
-# 源码不需要公开也能用：把 workflow 放在公开仓库里，源码放私有仓库，
-# 或者在公开仓库里只保留这个 workflow + README。
-name: Build Release
+
 
 on:
   push:
