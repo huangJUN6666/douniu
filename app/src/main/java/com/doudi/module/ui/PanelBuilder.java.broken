@@ -1,0 +1,2340 @@
+package com.doudi.module.ui;
+
+import android.app.Activity;
+import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.graphics.drawable.BitmapDrawable;
+import android.graphics.drawable.Drawable;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.LayerDrawable;
+import android.graphics.drawable.RippleDrawable;
+import android.content.res.ColorStateList;
+import android.net.Uri;
+import android.os.Build;
+
+import java.util.ArrayList;
+import java.util.List;
+import android.text.InputType;
+import android.util.TypedValue;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.Switch;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import com.doudi.module.Config;
+import com.doudi.module.util.Logs;
+
+/**
+ * 抖牛的界面：参考 WCX 的形态（状态卡 / 统计三宫格 / 工具 / 设备信息 / 底部四 Tab）。
+ * 全部用代码搭，不依赖模块资源，所以在抖音进程里内嵌显示时也不会串资源。
+ */
+public final class PanelBuilder {
+
+    // 这五个随主题变，所以不能是 final。面板每次打开都会重新搭一遍，
+    // 切换主题后重建一次就能全量生效。
+    public static int BG = 0xFFF4F4F7;
+    public static int CARD = 0xFFFFFFFF;
+    public static int TEXT = 0xFF16161A;
+    public static int SUB = 0xFF8A8A90;
+    public static int DIVIDER = 0xFFF0F0F4;
+    public static int HINT = 0xFFB4B4BC;
+    public static int STROKE = 0xFFEDEDF2;
+    public static int PILL_BG = 0xFFE7F7EC;
+    public static int PILL_TEXT = 0xFF11A356;
+
+    public static int ACCENT = 0xFFFE2C55;
+    /** 副色：渐变另一端。英雄卡、分区色条、统计块靠它才有层次。 */
+    public static int ACCENT2 = 0xFFFF7A45;
+    public static final int GREEN = 0xFF12B76A;
+    public static final int BLUE = 0xFF2F6BFF;
+
+    /** 当前主题预设，背景渐变与主/副色都从这里取。 */
+    private static Theme.Preset preset = Theme.PRESETS[0];
+
+    /** 当前是否深色，给需要微调底色的控件用。 */
+    private static boolean darkTheme;
+
+    /** 是否用了自定义背景图：卡片要跟着变半透明，否则整块白把图盖住 */
+    private static boolean hasCustomBg;
+
+    /**
+     * 磨砂后的背景图缓存（key = 原始 uri 字符串）。
+     *
+     * <p>背景图解码 + 两级缩放是整套面板里最贵的一步：一张 4000px 的照片，
+     * 先 decodeStream 一次量尺寸、再一次抽样解码，然后 createScaledBitmap 两次。
+     * 手机上实测量级在 80~250ms，全在主线程。切 Tab 会重建整页、每次 build 又调一次
+     * panelBackground，于是「点一下卡一下」。
+     *
+     * <p>图片本身不会变（uri 变了才算换图），所以磨砂结果按 uri 缓存住，
+     * 第二次以后直接命中，零解码。
+     */
+    private static final android.util.LruCache<String, Bitmap> BG_CACHE =
+            new android.util.LruCache<String, Bitmap>(24 * 1024 * 1024) {
+                @Override
+                protected int sizeOf(String key, Bitmap value) {
+                    return value == null ? 0 : value.getByteCount();
+                }
+            };
+
+    /** 正在后台解码的 uri，避免同一次 build 里重复排队 */
+    private static final java.util.Set<String> BG_LOADING =
+            java.util.Collections.synchronizedSet(new java.util.HashSet<String>());
+
+    /**
+     * 配置版本号：任何一次写配置都 +1。
+     *
+     * <p>切 Tab 时用它判断「这个页面还是不是最新的」——版本没变就不重建，
+     * 只切可见性。之前每点一次 Tab 都把整页 View 拆了重铺（几十个控件 + 若干 drawable），
+     * 手机上单次 20~50ms，连点会明显掉帧。
+     */
+    private static final java.util.concurrent.atomic.AtomicInteger CONFIG_REVISION =
+            new java.util.concurrent.atomic.AtomicInteger(1);
+
+    /** 配置被改写后由各 Store 的 put* 调用。 */
+    public static void touchConfig() {
+        CONFIG_REVISION.incrementAndGet();
+    }
+
+    /** 切换配色。浅色是原来的观感，深色对齐系统夜间模式。 */
+    /** 从配置解析主题：auto 跟系统，light/dark 强制；主题色跟随用户选择。 */
+    public static void applyTheme(Context ctx, Store store) {
+        boolean dark;
+        String mode = store == null ? "" : store.getString(Config.KEY_THEME_MODE, "");
+        if ("dark".equals(mode)) {
+            dark = true;
+        } else if ("light".equals(mode)) {
+            dark = false;
+        } else if ("auto".equals(mode)) {
+            dark = isNight(ctx);
+        } else {
+            dark = Config.darkMode();
+        }
+        // 先定预设，再算基础色：背景渐变的色标和正文色是两套东西，
+        // 但「深色还是浅色」这件事只由主题模式决定，预设不参与。
+        String presetId = "";
+        if (store != null) {
+            try {
+                presetId = store.getString(Config.KEY_THEME_PRESET, "");
+            } catch (Throwable ignored) {
+            }
+        }
+        preset = Theme.byId(presetId);
+        applyTheme(dark);
+
+        int accent = preset.accent;
+        if (store != null) {
+            try {
+                int stored = store.getInt(Config.KEY_THEME_ACCENT, preset.accent);
+                // 0 和全透明都当「没设置」：老版本从没写过这个键时可能读出 0
+                if (stored != 0) {
+                    accent = stored;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        ACCENT = accent;
+        // 副色：跟预设主色一致时用预设配好的那一支（这是设计过的搭配），
+        // 用户自己换过主色就按主色往亮里推一档，至少保证渐变两端不是同一个色。
+        ACCENT2 = accent == preset.accent ? preset.accent2 : Theme.shift(accent, 0.30f);
+        PILL_BG = blend(accent, dark ? 0xFF0A0A0D : 0xFFFFFFFF, dark ? 0.24f : 0.13f);
+        PILL_TEXT = accent;
+    }
+
+    private static boolean isNight(Context ctx) {
+        try {
+            int mode = ctx.getResources().getConfiguration().uiMode
+                    & android.content.res.Configuration.UI_MODE_NIGHT_MASK;
+            return mode == android.content.res.Configuration.UI_MODE_NIGHT_YES;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /** 把 accent 按比例混到 base 上，用来生成淡色底。 */
+    static int blend(int accent, int base, float ratio) {
+        try {
+            int r = (int) (android.graphics.Color.red(accent) * ratio
+                    + android.graphics.Color.red(base) * (1 - ratio));
+            int g = (int) (android.graphics.Color.green(accent) * ratio
+                    + android.graphics.Color.green(base) * (1 - ratio));
+            int b = (int) (android.graphics.Color.blue(accent) * ratio
+                    + android.graphics.Color.blue(base) * (1 - ratio));
+            return android.graphics.Color.rgb(r, g, b);
+        } catch (Throwable t) {
+            return accent;
+        }
+    }
+
+    /**
+     * 基础色。
+     *
+     * <p>正文色刻意用中性灰而不是带蓝的色：之前的正文是冷蓝色（0xFF0F2438），
+     * 那是配着蓝色背景调出来的，一换到落日橙、樱花粉这些暖色背景上就发脏。
+     * 中性灰放在任何预设上都干净。
+     */
+    public static void applyTheme(boolean dark) {
+        darkTheme = dark;
+        int[] bg = dark ? preset.darkBg : preset.lightBg;
+        if (dark) {
+            BG = bg[0];
+            CARD = 0xFF16161B;
+            TEXT = 0xFFF5F5F7;
+            SUB = 0xFF9A9AA2;
+            DIVIDER = 0xFF26262C;
+            HINT = 0xFF6A6A72;
+            STROKE = 0xFF2A2A31;
+            PILL_BG = 0xFF17301F;
+            PILL_TEXT = 0xFF4ADE80;
+        } else {
+            BG = bg[0];
+            CARD = 0xFFFFFFFF;
+            TEXT = 0xFF14161A;
+            SUB = 0xFF6B7280;
+            DIVIDER = 0xFFF0F1F4;
+            HINT = 0xFFA3A8B3;
+            STROKE = 0xFFE8EAEF;
+            PILL_BG = 0xFFE7F7EC;
+            PILL_TEXT = 0xFF11A356;
+        }
+    }
+
+    private static final String[] TABS = {"主页", "功能", "日志", "设置"};
+
+    /**
+     * 标题 → 图标编号。
+     *
+     * <p>全部是代码画的 24x24 线性图标（见 {@link IconDrawable}），
+     * 不引图片资源：模块要注入抖音进程，带 res 容易和宿主资源打架，
+     * 而且换主题时图标颜色能跟着走。
+     *
+     * <p>用关键词而不是全等匹配：像「已保存的会话语音」「群聊红包」这类
+     * 带前缀后缀的行，也能落到同一组图标上。
+     */
+    private static int iconFor(String title) {
+        if (title == null) {
+            return -1;
+        }
+        // 分类页那几行直接按名字给图标，不走下面的关键词匹配
+        if ("聊天".equals(title)) {
+            return 21;
+        }
+        if ("视频".equals(title)) {
+            return 13;
+        }
+        if ("余额".equals(title)) {
+            return 11;
+        }
+        if ("自动领取金币".equals(title)) {
+            return 15;
+        }
+        if ("大肥鱼".equals(title)) {
+            return 5;
+        }
+        if (title.contains("防撤回")) {
+            return 22;
+        }
+        // 设备信息
+        if (title.contains("抖音版本")) {
+            return 13;
+        }
+        if (title.contains("模块版本")) {
+            return 26;
+        }
+        if (title.contains("Android")) {
+            return 25;
+        }
+        if (title.contains("设备型号")) {
+            return 24;
+        }
+        if (title.contains("运行位置")) {
+            return 27;
+        }
+        if (title.contains("骰子")) {
+            return 9;
+        }
+        if (title.contains("语音")) {
+            return 10;
+        }
+        if (title.contains("红包")) {
+            return 11;
+        }
+        if (title.contains("转账")) {
+            return 12;
+        }
+        if (title.contains("金币") || title.contains("领取") || title.contains("宝箱")) {
+            return 15;
+        }
+        if (title.contains("广告")) {
+            return 14;
+        }
+        // 大肥鱼要排在「刷」前面：它叫「大肥鱼自动刷」，但语义是 AI 总开关
+        if (title.contains("大肥鱼")) {
+            return 5;
+        }
+        if (title.contains("保存") || title.contains("图集") || title.contains("下载")) {
+            return 17;
+        }
+        if (title.contains("节奏") || title.contains("刷多久") || title.contains("时长")
+                || title.contains("多久")) {
+            return 23;
+        }
+        if (title.contains("刷") || title.contains("视频")) {
+            return 13;
+        }
+        if (title.contains("过滤") || title.contains("跳过") || title.contains("关键词")
+                || title.contains("作者") || title.contains("点赞数")) {
+            return 16;
+        }
+        if (title.contains("点赞")) {
+            return 20;
+        }
+        if (title.contains("评论")) {
+            return 21;
+        }
+        if (title.contains("人设")) {
+            return 18;
+        }
+        if ("api".equalsIgnoreCase(title) || title.contains("接口")) {
+            return 19;
+        }
+        if (title.contains("任务") || title.contains("覆盖")) {
+            return 15;
+        }
+        if (title.contains("AI")) {
+            return 5;
+        }
+        if ("主题模式".equals(title)) {
+            return 4;
+        }
+        if ("黑白调试".equals(title)) {
+            return 6;
+        }
+        if ("配置自检".equals(title) || "刷新配置缓存".equals(title)) {
+            return 2;
+        }
+        return -1;
+    }
+
+    private static View iconView(Context ctx, int index) {
+        ImageView image = new ImageView(ctx);
+        // 明细页的图标统一上主题色：之前全是灰线，密密麻麻几十行看下来整页没有落点。
+        // 用 onTint 压一档，避免亮色主题（青、黄）在白色卡片上发飘。
+        image.setImageDrawable(new IconDrawable(index, onTint(ACCENT)));
+        return image;
+    }
+
+    /**
+     * 图标色块：圆角淡色底 + 同色图标。
+     *
+     * <p>纯线条图标在满屏白卡里几乎没有存在感，加一层淡色底之后
+     * 每一行都自带一个颜色锚点，整页看着才不空。
+     */
+    private static View iconTile(Context ctx, int index, int color) {
+        FrameLayout tile = new FrameLayout(ctx);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(dp(ctx, 12));
+        bg.setColor(blend(color, cardColor(), darkTheme ? 0.26f : 0.14f));
+        tile.setBackground(bg);
+
+        ImageView image = new ImageView(ctx);
+        image.setImageDrawable(new IconDrawable(index, color));
+        tile.addView(image, new FrameLayout.LayoutParams(
+                dp(ctx, 18), dp(ctx, 18), Gravity.CENTER));
+        return tile;
+    }
+
+    /**
+     * 每个分类固定一个色相。
+     *
+     * <p>不能按名字哈希取色：那会随主题变化、还会撞色；
+     * 分类是固定的四五个，写死映射最稳，用户也记得住「聊天是红的、视频是紫的」。
+     */
+    private static int categoryColor(String category) {
+        if (CAT_CHAT.equals(category)) {
+            return ACCENT;
+        }
+        if (CAT_VIDEO.equals(category)) {
+            return ACCENT2;
+        }
+        if (CAT_PAY.equals(category)) {
+            return GREEN;
+        }
+        if (CAT_COIN_TASK.equals(category)) {
+            return 0xFFF5A524;
+        }
+        if (CAT_FATFISH.equals(category)) {
+            return 0xFF7A5AF8;
+        }
+        if (CAT_FILTER.equals(category)) {
+            return 0xFF0EA5E9;
+        }
+        return ACCENT;
+    }
+
+    private static Typeface mediumFace;
+
+    private static Typeface medium() {
+        if (mediumFace == null) {
+            try {
+                mediumFace = Typeface.create("sans-serif-medium", Typeface.NORMAL);
+            } catch (Throwable t) {
+                mediumFace = Typeface.DEFAULT;
+            }
+        }
+        return mediumFace;
+    }
+
+    private PanelBuilder() {
+    }
+
+    /** 配置存储抽象：抖音进程里用 remote prefs，模块 App 里用普通 prefs。 */
+    public interface Store {
+        boolean getBoolean(String key, boolean def);
+
+        void putBoolean(String key, boolean value);
+
+        int getInt(String key, int def);
+
+        void putInt(String key, int value);
+
+        long getLong(String key, long def);
+
+        void putLong(String key, long value);
+
+        String getString(String key, String def);
+
+        void putString(String key, String value);
+
+        /** 配置自检：给「设置 → 配置自检」用，返回当前真实读取到的内容。 */
+        default String diagnose() {
+            return "当前存储不支持自检";
+        }
+    }
+
+    public static final class PrefsStore implements Store {
+        private final SharedPreferences prefs;
+
+        public PrefsStore(SharedPreferences prefs) {
+            this.prefs = prefs;
+        }
+
+        @Override
+        public boolean getBoolean(String key, boolean def) {
+            return prefs == null ? def : prefs.getBoolean(key, def);
+        }
+
+        @Override
+        public void putBoolean(String key, boolean value) {
+            try {
+                if (prefs != null) {
+                    prefs.edit().putBoolean(key, value).apply();
+                    touchConfig();
+                }
+            } catch (Throwable t) {
+                Logs.error("写配置失败 " + key + " " + t.getClass().getSimpleName());
+            }
+        }
+
+        @Override
+        public int getInt(String key, int def) {
+            return prefs == null ? def : prefs.getInt(key, def);
+        }
+
+        @Override
+        public void putInt(String key, int value) {
+            try {
+                if (prefs != null) {
+                    prefs.edit().putInt(key, value).apply();
+                    touchConfig();
+                }
+            } catch (Throwable t) {
+                Logs.error("写配置失败 " + key + " " + t.getClass().getSimpleName());
+            }
+        }
+
+        @Override
+        public String getString(String key, String def) {
+            return prefs == null ? def : prefs.getString(key, def);
+        }
+
+        @Override
+        public long getLong(String key, long def) {
+            if (prefs == null) {
+                return def;
+            }
+            try {
+                return prefs.getLong(key, def);
+            } catch (Throwable t) {
+                try {
+                    return prefs.getInt(key, (int) def);
+                } catch (Throwable ignored) {
+                    return def;
+                }
+            }
+        }
+
+        @Override
+        public void putLong(String key, long value) {
+            try {
+                if (prefs != null) {
+                    prefs.edit().putLong(key, value).apply();
+                    touchConfig();
+                }
+            } catch (Throwable t) {
+                Logs.error("写配置失败 " + key + " " + t.getClass().getSimpleName());
+            }
+        }
+
+        @Override
+        public void putString(String key, String value) {
+            try {
+                if (prefs != null) {
+                    prefs.edit().putString(key, value).apply();
+                    touchConfig();
+                }
+            } catch (Throwable t) {
+                Logs.error("写配置失败 " + key + " " + t.getClass().getSimpleName());
+            }
+        }
+
+        @Override
+        public String diagnose() {
+            if (prefs == null) {
+                return "配置对象为空（模块 App 未初始化）";
+            }
+            StringBuilder builder = new StringBuilder("配置来源: 模块 App 本地 prefs\n");
+            for (java.util.Map.Entry<String, ?> entry : prefs.getAll().entrySet()) {
+                builder.append(entry.getKey()).append(" = ").append(entry.getValue()).append('\n');
+            }
+            return builder.toString();
+        }
+    }
+
+    public static View build(Context ctx, Store store, Runnable onClose, boolean inHost,
+                             Runnable onReopen) {
+        applyTheme(ctx, store);
+        LinearLayout root = new LinearLayout(ctx);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackground(panelBackground(ctx, store));
+        // 缓存没命中时，主线程只铺了底色；图在后台解完再换上去（打开面板不再卡第一帧）
+        String bgKey = store == null ? null : store.getString(Config.KEY_THEME_BG, "");
+        if (bgKey != null && bgKey.startsWith("uri:")) {
+            attachBackgroundAsync(ctx, store, root, bgKey.substring(4));
+        }
+        sRoot = new java.lang.ref.WeakReference<>(root);
+        sStoreRef = new java.lang.ref.WeakReference<>(store);
+        sCtxRef = new java.lang.ref.WeakReference<>(ctx);
+        sRebuild = onReopen;
+
+        Header header = header(ctx, store, onClose, inHost);
+        root.addView(header.view);
+
+        FrameLayout content = new FrameLayout(ctx);
+        LinearLayout.LayoutParams contentParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+        root.addView(content, contentParams);
+
+        // 每个 Tab 都是一个空容器 + 一个渲染器：切回来时重新读取配置再铺一遍。
+        // 之前在 build() 里一次性把所有页都铺完，结果在「功能」里打开开关后回「主页」，
+        // 主页还是打开面板那一刻的旧快照，看起来就是「开了还说关闭」。
+        PageRenderer[] renderers = {
+                () -> homeTab(ctx, store, inHost),
+                () -> featuresTab(ctx, store, inHost),
+                () -> logTab(ctx),
+                () -> settingsTab(ctx, store, inHost, onReopen),
+        };
+        FrameLayout[] pages = new FrameLayout[renderers.length];
+        for (int i = 0; i < renderers.length; i++) {
+            FrameLayout page = new FrameLayout(ctx);
+            content.addView(page, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            page.setVisibility(View.GONE);
+            pages[i] = page;
+        }
+        render(pages[0], renderers[0]);
+        pages[0].setVisibility(View.VISIBLE);
+
+        root.addView(tabBar(ctx, pages, renderers, header));
+
+        if (onClose != null) {
+            root.setTag(onClose);
+        }
+        return root;
+    }
+
+    private interface PageRenderer {
+        View render();
+    }
+
+    private static void render(FrameLayout page, PageRenderer renderer) {
+        if (page == null || renderer == null) {
+            return;
+        }
+        page.removeAllViews();
+        View view = renderer.render();
+        page.addView(view, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        page.setTag(CONFIG_REVISION.get());
+    }
+
+    private static final class Header {
+        View view;
+        TextView title;
+        TextView subtitle;
+    }
+
+    private static final String[] TAB_HINTS = {
+            "状态 · 统计 · 设备信息",
+            "聊天 · 视频 · 余额",
+            "运行记录 · 排查问题",
+            "账号 · 界面 · 调试",
+    };
+
+    private static Header header(Context ctx, Store store, Runnable onClose, boolean inHost) {
+        Header holder = new Header();
+        LinearLayout header = new LinearLayout(ctx);
+        header.setOrientation(LinearLayout.VERTICAL);
+        header.setPadding(dp(ctx, 20), dp(ctx, 22), dp(ctx, 20), dp(ctx, 6));
+
+        LinearLayout titleRow = new LinearLayout(ctx);
+        titleRow.setOrientation(LinearLayout.HORIZONTAL);
+        titleRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        TextView title = new TextView(ctx);
+        title.setText(TABS[0]);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 26);
+        title.setTextColor(TEXT);
+        title.setLetterSpacing(-0.02f);
+        title.setTypeface(medium());
+        titleRow.addView(title, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        if (onClose != null) {
+            TextView close = new TextView(ctx);
+            close.setText("关闭");
+            close.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+            close.setTextColor(SUB);
+            close.setPadding(dp(ctx, 12), dp(ctx, 6), 0, dp(ctx, 6));
+            close.setClickable(true);
+            // 用 touch 消费掉整串事件：click 的 UP 在 Dialog dismiss 之后
+            // 有可能被重新分派给下面的设置页，正好落到「抖牛」那一行，
+            // 表现就是「点关闭 → 面板闪一下又回来了」。
+            close.setOnTouchListener((v, e) -> {
+                if (e.getAction() == android.view.MotionEvent.ACTION_UP) {
+                    onClose.run();
+                }
+                return true;
+            });
+            titleRow.addView(close);
+        }
+        header.addView(titleRow);
+
+        TextView subtitle = new TextView(ctx);
+        subtitle.setText(TAB_HINTS[0]);
+        subtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        subtitle.setTextColor(SUB);
+        subtitle.setLetterSpacing(0.01f);
+        LinearLayout.LayoutParams subtitleParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        subtitleParams.topMargin = dp(ctx, 4);
+        header.addView(subtitle, subtitleParams);
+        holder.view = header;
+        holder.title = title;
+        holder.subtitle = subtitle;
+        return holder;
+    }
+
+    // ---------------- 主页 ----------------
+
+    private static View homeTab(Context ctx, Store store, boolean inHost) {
+        com.doudi.module.util.MoneyStats.init(ctx);
+        LinearLayout list = column(ctx);
+
+        // 英雄卡：整块主色渐变，白字。这是整个面板里颜色最重的一块，
+        // 一眼就能看出「换了一套皮」，而不是只有几个小圆点变了色。
+        LinearLayout status = heroCard(ctx);
+        LinearLayout statusRow = new LinearLayout(ctx);
+        statusRow.setOrientation(LinearLayout.HORIZONTAL);
+        statusRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        // 动态流光环替代静态绿勾：动效本身表达「正在运行」。
+        // 这里传白色——绿环压在红/紫渐变上会脏。
+        View badge = new FlowingBadge(ctx, inHost, 0xFFFFFFFF);
+        LinearLayout.LayoutParams badgeParams =
+                new LinearLayout.LayoutParams(dp(ctx, 46), dp(ctx, 46));
+        badgeParams.rightMargin = dp(ctx, 14);
+        statusRow.addView(badge, badgeParams);
+
+        LinearLayout statusText = new LinearLayout(ctx);
+        statusText.setOrientation(LinearLayout.VERTICAL);
+        TextView statusTitle = new TextView(ctx);
+        statusTitle.setText(inHost ? "模块已激活" : "模块已安装");
+        statusTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 23);
+        statusTitle.setTextColor(0xFFFFFFFF);
+        statusTitle.setTypeface(medium());
+        statusText.addView(statusTitle);
+
+        TextView statusSub = new TextView(ctx);
+        statusSub.setText(inHost ? "钩子在抖音进程内运行中" : "在 Vector 中启用并勾选抖音后生效");
+        statusSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        statusSub.setTextColor(0xD9FFFFFF);
+        statusText.addView(statusSub);
+        statusRow.addView(statusText, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        status.addView(statusRow);
+
+        // 版本 + 更新状态：和 QMod 一样分两列，一眼能看到装的是哪一版
+        status.addView(hairline(ctx, 0x33FFFFFF));
+        LinearLayout metaRow = new LinearLayout(ctx);
+        metaRow.setOrientation(LinearLayout.HORIZONTAL);
+        metaRow.addView(metaColumn(ctx, "版本", "v" + moduleVersion(ctx),
+                0xFFFFFFFF, 0xB3FFFFFF), weighted(ctx));
+        metaRow.addView(metaColumn(ctx, "主题", preset.name, 0xFFFFFFFF, 0xB3FFFFFF), weighted(ctx));
+        status.addView(metaRow);
+
+        addTo(list, status, dp(ctx, 12));
+
+        // 统计三宫格
+        LinearLayout stats = new LinearLayout(ctx);
+        stats.setOrientation(LinearLayout.HORIZONTAL);
+        int enabled = countEnabled(store);
+        // 三个色块跟主题走：主色 / 副色 / 绿，不再写死三个无关的颜色
+        stats.addView(statCard(ctx, String.valueOf(enabled), "已启用", GREEN), weighted(ctx));
+        stats.addView(statCard(ctx, "3", "全部功能", ACCENT), weighted(ctx));
+        stats.addView(statCard(ctx, "3", "分类", ACCENT2), weighted(ctx));
+        addTo(list, stats, dp(ctx, 14));
+
+        // ---------------- 以下是原「设置」页，合并进主页 ----------------
+        list.addView(sectionTitle(ctx, "设备信息"));
+
+        LinearLayout infoCard = card(ctx);
+        infoCard.addView(infoRow(ctx, "抖音版本", hostVersion(ctx)));
+        infoCard.addView(divider(ctx));
+        infoCard.addView(infoRow(ctx, "模块版本", moduleVersion(ctx)));
+        infoCard.addView(divider(ctx));
+        infoCard.addView(infoRow(ctx, "Android 版本",
+                Build.VERSION.RELEASE + " (API " + Build.VERSION.SDK_INT + ")"));
+        infoCard.addView(divider(ctx));
+        infoCard.addView(infoRow(ctx, "设备型号", Build.MANUFACTURER + " " + Build.MODEL));
+        infoCard.addView(divider(ctx));
+        infoCard.addView(infoRow(ctx, "运行位置", inHost ? "抖音进程内" : "模块 App"));
+        addTo(list, infoCard);
+
+        return wrapScroll(ctx, list);
+    }
+
+    private static int countEnabled(Store store) {
+        int count = 0;
+        if (store.getBoolean(Config.KEY_ENABLED, false)) {
+            count++;
+        }
+        if (store.getBoolean(Config.KEY_ANTI_RECALL, false)) {
+            count++;
+        }
+        int dice = store.getInt(Config.KEY_DICE, 0);
+        if (dice >= 1 && dice <= 6) {
+            count++;
+        }
+        return count;
+    }
+
+    // ---------------- 功能 ----------------
+
+    private static View featuresTabLegacy(Context ctx, Store store, boolean inHost) {
+        LinearLayout list = column(ctx);
+
+        list.addView(sectionTitle(ctx, "红包"));
+
+        LinearLayout redCard = card(ctx);
+        Switch redSwitch = new Switch(ctx);
+        redSwitch.setText("自动领取私信红包");
+        redSwitch.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        redSwitch.setTextColor(TEXT);
+        redSwitch.setPadding(0, dp(ctx, 8), 0, dp(ctx, 8));
+        redSwitch.setChecked(store.getBoolean(Config.KEY_ENABLED, false));
+        redCard.addView(redSwitch);
+
+        TextView delayLabel = smallLabel(ctx, "领取延迟（毫秒，0-10000）");
+        redCard.addView(delayLabel);
+        EditText delayInput = new EditText(ctx);
+        delayInput.setInputType(InputType.TYPE_CLASS_NUMBER);
+        delayInput.setText(String.valueOf(store.getInt(Config.KEY_DELAY, Config.DEFAULT_DELAY)));
+        delayInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        redCard.addView(delayInput);
+
+        redCard.addView(smallLabel(ctx, "跳过口令关键词（逗号或换行分隔）"));
+        EditText skipInput = new EditText(ctx);
+        skipInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
+        skipInput.setText(store.getString(Config.KEY_SKIP, ""));
+        skipInput.setHint("例如：专属、内部");
+        skipInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        redCard.addView(skipInput);
+        addTo(list, redCard);
+
+        list.addView(sectionTitle(ctx, "聊天"));
+        LinearLayout chatCard = card(ctx);
+        Switch recallSwitch = new Switch(ctx);
+        recallSwitch.setText("防撤回（保留已撤回的消息）");
+        recallSwitch.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        recallSwitch.setTextColor(TEXT);
+        recallSwitch.setPadding(0, dp(ctx, 8), 0, dp(ctx, 8));
+        recallSwitch.setChecked(store.getBoolean(Config.KEY_ANTI_RECALL, false));
+        chatCard.addView(recallSwitch);
+
+        chatCard.addView(smallLabel(ctx, "自定义骰子点数（0 关闭，1-6 固定）"));
+        EditText diceInput = new EditText(ctx);
+        diceInput.setInputType(InputType.TYPE_CLASS_NUMBER);
+        diceInput.setText(String.valueOf(store.getInt(Config.KEY_DICE, 0)));
+        diceInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        chatCard.addView(diceInput);
+        addTo(list, chatCard);
+
+        Button save = new Button(ctx);
+        save.setText("保存设置");
+        save.setAllCaps(false);
+        save.setOnClickListener(v -> {
+            int delay = Config.DEFAULT_DELAY;
+            try {
+                delay = Integer.parseInt(delayInput.getText().toString().trim());
+            } catch (Throwable ignored) {
+            }
+            delay = Math.max(0, Math.min(delay, 10000));
+            delayInput.setText(String.valueOf(delay));
+
+            int dice = 0;
+            try {
+                dice = Integer.parseInt(diceInput.getText().toString().trim());
+            } catch (Throwable ignored) {
+            }
+            dice = Math.max(0, Math.min(dice, 6));
+            diceInput.setText(String.valueOf(dice));
+
+            store.putBoolean(Config.KEY_ENABLED, redSwitch.isChecked());
+            store.putInt(Config.KEY_DELAY, delay);
+            store.putString(Config.KEY_SKIP, skipInput.getText().toString());
+            store.putBoolean(Config.KEY_ANTI_RECALL, recallSwitch.isChecked());
+            store.putInt(Config.KEY_DICE, dice);
+
+            Logs.add("保存配置 红包=" + redSwitch.isChecked() + " 延迟=" + delay
+                    + " 防撤回=" + recallSwitch.isChecked() + " 骰子=" + dice);
+            Toast.makeText(ctx, "已保存，立即生效", Toast.LENGTH_SHORT).show();
+        });
+        LinearLayout.LayoutParams saveParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        saveParams.setMargins(dp(ctx, 20), dp(ctx, 18), dp(ctx, 20), dp(ctx, 24));
+        list.addView(save, saveParams);
+
+        return wrapScroll(ctx, list);
+    }
+
+    // ---------------- 功能（分类页，参考 WCX 的形态） ----------------
+
+    private static final String CAT_CHAT = "聊天";
+    private static final String CAT_VIDEO = "视频";
+    /** 三大版块之一：红包领取 + 余额/资产伪装合并展示。 */
+    private static final String CAT_PAY = "余额";
+    /** 自动领取金币：进任务页自动点签到/宝箱/领取。 */
+    private static final String CAT_COIN_TASK = "自动领取金币";
+    /** 大肥鱼：AI 按人设决定看什么、看多久。 */
+    private static final String CAT_FATFISH = "大肥鱼";
+    /**
+     * 内容过滤不再是独立版块，作为「视频」下的二级页。
+     *
+     * 常量保留原值：它是路由用的标识，不是显示文案，
+     * 改成"视频·内容过滤"这类带分隔符的名字反而容易和 CAT_VIDEO 混淆。
+     */
+    private static final String CAT_FILTER = "内容过滤";
+
+    private static View featuresTab(Context ctx, Store store, boolean inHost) {
+        FrameLayout host = new FrameLayout(ctx);
+        showCategoryList(ctx, store, host, inHost);
+        return host;
+    }
+
+    private static void showCategoryList(Context ctx, Store store, FrameLayout host, boolean inHost) {
+        host.removeAllViews();
+        LinearLayout list = column(ctx);
+        list.addView(sectionTitle(ctx, "功能分类"));
+
+        LinearLayout card = card(ctx);
+        card.addView(categoryRow(ctx, store, host, inHost, CAT_CHAT,
+                "防撤回、自定义骰子、语音保存"));
+        card.addView(divider(ctx));
+        card.addView(categoryRow(ctx, store, host, inHost, CAT_VIDEO,
+                "自动刷视频、去水印保存、内容过滤"));
+        card.addView(divider(ctx));
+        card.addView(categoryRow(ctx, store, host, inHost, CAT_PAY,
+                "自动抢红包、余额与资产伪装"));
+        // 金币任务页只有极速版有，正式版不显示这个分类
+        if (com.doudi.module.DouDiModule.isLite()) {
+            card.addView(divider(ctx));
+            card.addView(categoryRow(ctx, store, host, inHost, CAT_COIN_TASK,
+                    "自动签到、开宝箱、领取任务奖励"));
+        }
+        card.addView(divider(ctx));
+        card.addView(categoryRow(ctx, store, host, inHost, CAT_FATFISH,
+                "AI 按人设自己刷，代替固定节奏"));
+        // 只能加一次：同一个 View 加第二次会抛
+        // IllegalStateException: The specified child already has a parent，
+        // 表现就是点「模块功能」直接闪退。
+        addTo(list, card);
+
+        TextView tip = new TextView(ctx);
+        tip.setText("开关改动 2 秒内同步到抖音进程，无需重启。");
+        tip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        tip.setTextColor(SUB);
+        tip.setPadding(dp(ctx, 24), dp(ctx, 14), dp(ctx, 24), dp(ctx, 24));
+        list.addView(tip);
+
+        host.addView(wrapScroll(ctx, list));
+    }
+
+    private static View categoryRow(Context ctx, Store store, FrameLayout host, boolean inHost,
+                                    String category, String desc) {
+        LinearLayout row = new LinearLayout(ctx);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(ctx, 14), 0, dp(ctx, 14));
+        row.setOnClickListener(v -> showCategoryDetail(ctx, store, host, inHost, category));
+
+        int icon = iconFor(category);
+        if (icon >= 0) {
+            LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(
+                    dp(ctx, 38), dp(ctx, 38));
+            iconLp.rightMargin = dp(ctx, 14);
+            row.addView(iconTile(ctx, icon, categoryColor(category)), iconLp);
+        }
+
+        LinearLayout text = new LinearLayout(ctx);
+        text.setOrientation(LinearLayout.VERTICAL);
+
+        // 标题行：标题 + 已启用胶囊。之前把「N 已启用」拼在说明文字后面，
+        // 一长就折行，读起来是「0 已启 用」这种断法，很难看。
+        LinearLayout titleRow = new LinearLayout(ctx);
+        titleRow.setOrientation(LinearLayout.HORIZONTAL);
+        titleRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        TextView title = new TextView(ctx);
+        title.setText(category);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        title.setTextColor(TEXT);
+        title.setTypeface(medium());
+        titleRow.addView(title);
+
+        int enabledCount = categoryEnabled(store, category);
+        TextView pill = new TextView(ctx);
+        pill.setText(enabledCount + " 开");
+        pill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        int pillColor = enabledCount > 0 ? categoryColor(category) : HINT;
+        pill.setTextColor(pillColor);
+        GradientDrawable pillBg = new GradientDrawable();
+        pillBg.setCornerRadius(dp(ctx, 20));
+        pillBg.setColor(blend(pillColor, cardColor(), darkTheme ? 0.24f : 0.13f));
+        pill.setBackground(pillBg);
+        pill.setPadding(dp(ctx, 8), dp(ctx, 1), dp(ctx, 8), dp(ctx, 1));
+        LinearLayout.LayoutParams pillLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        pillLp.leftMargin = dp(ctx, 8);
+        titleRow.addView(pill, pillLp);
+        text.addView(titleRow);
+
+        TextView sub = new TextView(ctx);
+        sub.setText(desc);
+        sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        sub.setTextColor(SUB);
+        sub.setPadding(0, dp(ctx, 2), 0, 0);
+        text.addView(sub);
+
+        row.addView(text, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView arrow = new TextView(ctx);
+        arrow.setText("›");
+        arrow.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
+        arrow.setTextColor(HINT);
+        arrow.setPadding(dp(ctx, 6), 0, 0, 0);
+        row.addView(arrow);
+        return row;
+    }
+
+    private static int categoryEnabled(Store store, String category) {
+        if (CAT_FILTER.equals(category)) {
+            int count = 0;
+            if (store.getBoolean(Config.KEY_SKIP_AD, false)) {
+                count++;
+            }
+            if (store.getBoolean(Config.KEY_SKIP_IMAGE, false)) {
+                count++;
+            }
+            if (store.getBoolean(Config.KEY_SKIP_LIVE, false)) {
+                count++;
+            }
+            return count;
+        }
+        if (CAT_CHAT.equals(category)) {
+            int count = store.getBoolean(Config.KEY_ANTI_RECALL, false) ? 1 : 0;
+            int dice = store.getInt(Config.KEY_DICE, 0);
+            if (dice >= 1 && dice <= 6) {
+                count++;
+            }
+            return count;
+        }
+        if (CAT_VIDEO.equals(category)) {
+            // 视频页现在是「自动刷视频 + 内容过滤」两块，摘要两块都算，
+            // 否则列表上永远显示"0 已启用"，看起来像没生效。
+            int count = store.getBoolean(Config.KEY_AUTO_SCROLL, false) ? 1 : 0;
+            if (store.getBoolean(Config.KEY_SKIP_AD, false)) {
+                count++;
+            }
+            if (store.getBoolean(Config.KEY_SKIP_IMAGE, false)) {
+                count++;
+            }
+            if (store.getBoolean(Config.KEY_SKIP_LIVE, false)) {
+                count++;
+            }
+            if (!store.getString(Config.KEY_FILTER_WORDS, "").trim().isEmpty()) {
+                count++;
+            }
+            if (!store.getString(Config.KEY_FILTER_AUTHORS, "").trim().isEmpty()) {
+                count++;
+            }
+            if (store.getInt(Config.KEY_FILTER_MIN_LIKE, 0) > 0) {
+                count++;
+            }
+            return count;
+        }
+        if (CAT_COIN_TASK.equals(category)) {
+            return store.getBoolean(Config.KEY_COIN_TASK, false) ? 1 : 0;
+        }
+        if (CAT_FATFISH.equals(category)) {
+            // 大肥鱼只有「大肥鱼自动刷」这一个总开关，摘要按它算
+            return store.getBoolean(Config.KEY_AUTO_FLOW, false) ? 1 : 0;
+        }
+        if (CAT_PAY.equals(category)) {
+            int count = store.getBoolean(Config.KEY_ENABLED, false) ? 1 : 0;
+            if (balanceEnabled(store)) {
+                count++;
+            }
+            if (store.getBoolean(Config.KEY_TRANSFER, false)) {
+                count++;
+            }
+            return count;
+        }
+        return 0;
+    }
+
+    private static void showCategoryDetail(Context ctx, Store store, FrameLayout host,
+                                           boolean inHost, String category) {
+        host.removeAllViews();
+        // 开关之间有联动（打开大肥鱼自动刷会顺手打开点赞/评论），
+        // 联动后需要把这一页重画一遍，否则旁边的开关还停在旧状态。
+        sDetailRefresh = () -> showCategoryDetail(ctx, store, host, inHost, category);
+        LinearLayout list = column(ctx);
+
+        LinearLayout head = new LinearLayout(ctx);
+        head.setOrientation(LinearLayout.HORIZONTAL);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        head.setPadding(dp(ctx, 18), dp(ctx, 14), dp(ctx, 20), dp(ctx, 10));
+
+        head.addView(backButton(ctx, () -> showCategoryList(ctx, store, host, inHost)),
+                new LinearLayout.LayoutParams(dp(ctx, 40), dp(ctx, 40)));
+
+        LinearLayout titles = new LinearLayout(ctx);
+        titles.setOrientation(LinearLayout.VERTICAL);
+        titles.setPadding(dp(ctx, 12), 0, 0, 0);
+
+        TextView title = new TextView(ctx);
+        title.setText(category);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 21);
+        title.setTextColor(TEXT);
+        title.setTypeface(medium());
+        titles.addView(title);
+
+        TextView count = new TextView(ctx);
+        count.setText(categoryEnabled(store, category) + " 已启用");
+        count.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        count.setTextColor(SUB);
+        count.setPadding(0, dp(ctx, 3), 0, 0);
+        titles.addView(count);
+
+        head.addView(titles, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        list.addView(head);
+
+        LinearLayout card = card(ctx);
+        if (CAT_FILTER.equals(category)) {
+            card.addView(toggleRow(ctx, store, Config.KEY_SKIP_AD, "跳过广告",
+                    "刷到广告时自动划走，进入下一条", null));
+            card.addView(divider(ctx));
+            card.addView(toggleRow(ctx, store, Config.KEY_SKIP_IMAGE, "跳过图文",
+                    "刷到图片轮播时自动划走（只保留视频）", null));
+            card.addView(divider(ctx));
+            card.addView(toggleRow(ctx, store, Config.KEY_SKIP_LIVE, "跳过直播",
+                    "刷到直播间时自动划走", null));
+            card.addView(divider(ctx));
+            card.addView(navRow(ctx, "关键词过滤",
+                    describeRules(store.getString(Config.KEY_FILTER_WORDS, ""), "文案含这些词就划过"),
+                    () -> textRuleDialog(ctx, store, Config.KEY_FILTER_WORDS, "关键词过滤",
+                            "每行一个，或用逗号分隔。作品文案里出现就自动划过。")));
+            card.addView(divider(ctx));
+            card.addView(navRow(ctx, "作者过滤",
+                    describeRules(store.getString(Config.KEY_FILTER_AUTHORS, ""), "这些作者的作品划过"),
+                    () -> textRuleDialog(ctx, store, Config.KEY_FILTER_AUTHORS, "作者过滤",
+                            "填昵称或抖音号，每行一个。匹配到就自动划过。")));
+            card.addView(divider(ctx));
+            card.addView(navRow(ctx, "最低点赞数",
+                    store.getInt(Config.KEY_FILTER_MIN_LIKE, 0) <= 0
+                            ? "未设置，不按点赞过滤"
+                            : "低于 " + store.getInt(Config.KEY_FILTER_MIN_LIKE, 0) + " 赞的作品划过",
+                    () -> numberRuleDialog(ctx, store)));
+            card.addView(divider(ctx));
+            // 累计统计：让用户能直接看出过滤到底有没有在工作，
+            // 不用去翻日志。点一下清零，方便对比开/关前后的效果。
+            card.addView(navRow(ctx,
+                    "已累计跳过 " + Config.skipTotal() + " 条",
+                    "广告 " + Config.skipCount("广告")
+                            + " · 图文 " + Config.skipCount("图文")
+                            + " · 直播 " + Config.skipCount("直播")
+                            + "　　点一下清零",
+                    () -> {
+                        Config.resetSkipCount();
+                        showCategoryDetail(ctx, store, host, inHost, category);
+                    }));
+        } else if (CAT_CHAT.equals(category)) {
+            card.addView(toggleRow(ctx, store, Config.KEY_ANTI_RECALL, "聊天防撤回",
+                    "对方撤回后消息仍保留在本地会话里", null));
+            card.addView(divider(ctx));
+            card.addView(toggleRow(ctx, store, Config.KEY_DICE, "自定义骰子",
+                    "发骰子时固定点数，0 为关闭", () -> diceDialog(ctx, store)));
+            card.addView(divider(ctx));
+            card.addView(toggleRow(ctx, store, Config.KEY_VOICE_SAVE, "会话语音保存",
+                    "长按聊天里的语音，可保存为音频文件到 Music/DouDi", null));
+            card.addView(divider(ctx));
+            card.addView(toggleRow(ctx, store, Config.KEY_COMMENT_VOICE_SAVE, "评论语音保存",
+                    "长按评论区里的语音评论，面板里会出现「保存语音」", null));
+            card.addView(divider(ctx));
+            card.addView(navRow(ctx, "已保存的会话语音",
+                    "试听聊天里保存过的语音，并查看存放路径",
+                    () -> voiceLibraryDialog(ctx, store, "chat", "已保存的会话语音")));
+            card.addView(divider(ctx));
+            card.addView(navRow(ctx, "已保存的评论语音",
+                    "试听评论区保存过的语音，并查看存放路径",
+                    () -> voiceLibraryDialog(ctx, store, "comment", "已保存的评论语音")));
+        } else if (CAT_COIN_TASK.equals(category)) {
+            card.addView(toggleRow(ctx, store, Config.KEY_COIN_TASK, "自动领金币任务",
+                    "打开金币任务页时，自动点签到 / 开宝箱 / 领取", null));
+            card.addView(divider(ctx));
+
+            card.addView(navRow(ctx, "覆盖哪些任务",
+                    "签到、开宝箱、看视频、搜索、看小说、步数",
+                    () -> toastInfo(ctx, "自动领取覆盖的任务\n\n"
+                            + "签到 / 补签、开宝箱、领取视频奖励、\n"
+                            + "搜索奖励、看小说奖励、步数奖励。\n\n"
+                            + "怎么做：进入金币任务页后，自动找「签到」「开宝箱」"
+                            + "「领取」这类按钮，逐个点一遍；\n"
+                            + "不点提现、兑换、支付等有资金副作用的入口；\n"
+                            + "同一个按钮只点一次，一轮只点一个，避免弹窗叠弹窗。")));
+        } else if (CAT_FATFISH.equals(category)) {
+            // 这里只是总开关：开了之后会话页右下角会出现「✦ 大肥鱼」按钮，
+            // 频率、指定会话这些参数全部在按钮里调，面板不再重复放一份。
+            card.addView(toggleRow(ctx, store, Config.KEY_FATFISH_GROUP_REPLY, "会话大肥鱼",
+                    Config.fatFishGroupReply()
+                            ? "已开启 · 会话页右下角有「✦ 大肥鱼」按钮，参数在按钮里调"
+                            : "关闭 · 开启后会话页右下角出现按钮",
+                    null));
+            card.addView(divider(ctx));
+            // 总开关放最上面，齿轮直接进「刷多久 / 概率」，
+            // 不再单列一行「一条龙目标」——本来就是同一个开关的参数。
+            // 开这个开关 = 默认把自动点赞 / 自动评论也打开（可以再手动关掉）
+            card.addView(toggleRow(ctx, store, Config.KEY_AUTO_FLOW, "大肥鱼自动刷",
+                    "点这一行设置刷多久（默认 60 分钟，到点自动停）",
+                    () -> flowDialog(ctx, store)));
+            card.addView(divider(ctx));
+            card.addView(toggleRow(ctx, store, Config.KEY_FATFISH_LIKE, "自动点赞",
+                    "点这一行设置：" + Config.likeRateSummary(),
+                    () -> likeSettingsDialog(ctx, store)));
+            card.addView(divider(ctx));
+            card.addView(toggleRow(ctx, store, Config.KEY_FATFISH_COMMENT, "自动评论",
+                    "点这一行设置：" + Config.commentTargetName() + " · "
+                            + Config.commentRateSummary()
+                            + " · 每次最多 " + Config.fatFishCommentMax() + " 条",
+                    () -> commentSettingsDialog(ctx, store)));
+            // 看广告赚金币只有极速版有；正式版这块直接不显示
+            if (com.doudi.module.DouDiModule.isLite()) {
+                card.addView(divider(ctx));
+                card.addView(toggleRow(ctx, store, Config.KEY_AD_TASK, "自动看广告",
+                        "每轮 " + Config.flowAds() + " 个 · 刷视频间隙进「赚钱」页看，播完自动回来",
+                        () -> adsDialog(ctx, store)));
+            }
+            card.addView(divider(ctx));
+            card.addView(navRow(ctx, "人设",
+                    Config.personaName() + " · " + com.doudi.module.util.Personas.descOf(
+                            Config.fatFishPreset() == null ? "" : Config.fatFishPreset()),
+                    () -> personaPicker(ctx, store,
+                            () -> showCategoryDetail(ctx, store, host, inHost, CAT_FATFISH))));
+            card.addView(divider(ctx));
+            card.addView(navRow(ctx, "api",
+                    aiSummary(store) + " · 点此配置",
+                    () -> showAiPage(ctx, store, host,
+                            () -> showCategoryDetail(ctx, store, host, inHost, CAT_FATFISH))));
+        } else if (CAT_PAY.equals(category)) {
+            // 资产伪装放最上面：它是最常改的一项，藏在红包三连下面不好找
+            card.addView(balanceRow(ctx, store));
+            card.addView(divider(ctx));
+            card.addView(toggleRow(ctx, store, Config.KEY_ENABLED, "自动抢红包",
+                    "总开关：会话里出现红包消息就自动拆开", () -> redPacketDialog(ctx, store)));
+            card.addView(divider(ctx));
+            card.addView(toggleRow(ctx, store, Config.KEY_GRAB_PRIVATE, "私聊红包",
+                    "好友私聊里收到的红包自动领取", null));
+            card.addView(divider(ctx));
+            card.addView(toggleRow(ctx, store, Config.KEY_GRAB_GROUP, "群聊红包",
+                    "群聊里别人发的红包自动领取（自己发的会跳过）", null));
+            card.addView(divider(ctx));
+            card.addView(navRow(ctx, "后台监控",
+                    com.doudi.module.hook.RedPacketWatcher.shortStatus(),
+                    () -> backgroundMonitorDialog(ctx, store)));
+            card.addView(divider(ctx));
+            card.addView(toggleRow(ctx, store, Config.KEY_TRANSFER, "自动接收转账",
+                    "私信收到转账后自动确认收款，金额计入统计", null));
+            card.addView(divider(ctx));
+            card.addView(navRow(ctx, "红包金额统计",
+                    moneySummary(), () -> moneyDialog(ctx)));
+        } else {
+            // 视频版块：自动刷视频放最上面（最常用），下面才是内容过滤和保存
+            card.addView(toggleRow(ctx, store, Config.KEY_AUTO_SCROLL, "自动刷视频",
+                    "", () -> scrollSecondsDialog(ctx, store)));
+            card.addView(divider(ctx));
+            card.addView(navRow(ctx, "节奏设置",
+                    "finish".equals(store.getString(Config.KEY_SCROLL_MODE, "random"))
+                            ? "刷完再翻 · 上限 " + store.getInt(Config.KEY_SCROLL_MAX, 60) + " 秒"
+                            : "随机 " + store.getInt(Config.KEY_SCROLL_MIN, 12)
+                            + "~" + store.getInt(Config.KEY_SCROLL_MAX, 60) + " 秒",
+                    () -> scrollSecondsDialog(ctx, store)));
+            card.addView(divider(ctx));
+            card.addView(toggleRow(ctx, store, Config.KEY_AD_MODE, "广告模式",
+                    "只刷广告：命中 0.01 类就停留 " + Config.adHoldSeconds() + " 秒看完并记一笔"
+                            + "（出哪条广告由服务端决定，这里做的是喂信号）",
+                    () -> adModeDialog(ctx, store)));
+            card.addView(divider(ctx));
+            card.addView(navRow(ctx, "0.01 广告记录",
+                    com.doudi.module.hook.AdModeHook.summary(), () -> adRecordsDialog(ctx)));
+            card.addView(divider(ctx));
+            card.addView(navRow(ctx, "内容过滤",
+                    "跳过广告 / 图文 / 直播，可加关键词、作者、低赞条件",
+                    () -> showCategoryDetail(ctx, store, host, inHost, CAT_FILTER)));
+            card.addView(divider(ctx));
+            card.addView(navRow(ctx, "保存当前视频 / 图集",
+                    "去水印存到相册（Movies/DouDi、Pictures/DouDi）",
+                    () -> com.doudi.module.hook.VideoSaver.saveCurrent(ctx)));
+            card.addView(divider(ctx));
+            card.addView(disabledRow(ctx, "评论区图片保存",
+                    "保存评论里的图片和表情（规划中）"));
+        }
+        addTo(list, card);
+
+        host.addView(wrapScroll(ctx, list));
+    }
+
+    /** 当前二级页的「重画一次」入口，给开关联动用；离开页面后置空由下次渲染覆盖。 */
+    private static Runnable sDetailRefresh;
+
+    private static View toggleRow(Context ctx, Store store, String key, String title,
+                                  String desc, Runnable gearAction) {
+        LinearLayout row = new LinearLayout(ctx);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(ctx, 15), 0, dp(ctx, 15));
+
+        int icon = iconFor(title);
+        if (icon >= 0) {
+            LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(
+                    dp(ctx, 20), dp(ctx, 20));
+            iconLp.rightMargin = dp(ctx, 14);
+            row.addView(iconView(ctx, icon), iconLp);
+        }
+
+        LinearLayout text = new LinearLayout(ctx);
+        text.setOrientation(LinearLayout.VERTICAL);
+
+        LinearLayout titleRow = new LinearLayout(ctx);
+        titleRow.setOrientation(LinearLayout.HORIZONTAL);
+        titleRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        TextView name = new TextView(ctx);
+        name.setText(title);
+        name.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        name.setTextColor(TEXT);
+        name.setTypeface(medium());
+        titleRow.addView(name);
+
+        if (gearAction != null) {
+            // 齿轮只是个提示：真正能点的是整行。
+            // 之前只有 20dp 的图标可点，手指根本戳不准，用户会以为「进不去设置」。
+            TextView gear = new TextView(ctx);
+            gear.setText("⚙");
+            gear.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
+            gear.setTextColor(SUB);
+            gear.setPadding(dp(ctx, 8), 0, dp(ctx, 4), 0);
+            gear.setOnClickListener(v -> gearAction.run());
+            titleRow.addView(gear);
+            row.setClickable(true);
+            row.setOnClickListener(v -> gearAction.run());
+        }
+        text.addView(titleRow);
+
+        // 说明文字留空就不建控件：否则会空出一截，行高看着忽高忽低
+        if (desc != null && !desc.isEmpty()) {
+            TextView sub = new TextView(ctx);
+            sub.setText(desc);
+            sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+            sub.setTextColor(SUB);
+            sub.setLineSpacing(dp(ctx, 2), 1f);
+            sub.setPadding(0, dp(ctx, 3), 0, 0);
+            text.addView(sub);
+        }
+
+        row.addView(text, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        boolean checked = key.equals(Config.KEY_DICE)
+                ? store.getInt(key, 0) >= 1
+                // 后台监控默认是开的，读默认值要跟 Config.bgWatch() 对齐，
+                // 否则第一次打开面板会显示成「关」，用户会以为没生效。
+                : store.getBoolean(key, key.equals(Config.KEY_BG_WATCH));
+        SwitchView toggle = new SwitchView(ctx, checked);
+        toggle.setOnChange(() -> {
+            boolean isChecked = toggle.isChecked();
+            if (key.equals(Config.KEY_DICE)) {
+                store.putInt(key, isChecked ? 6 : 0);
+                Logs.add("功能 " + title + " = " + (isChecked ? "6" : "关闭"));
+            } else if (key.equals(Config.KEY_DEBUG_LOG)) {
+                store.putBoolean(key, isChecked);
+                // 立刻生效，不用重启抖音。
+                Logs.setVerbose(isChecked);
+                Logs.add("黑白调试 = " + (isChecked ? "开" : "关"));
+            } else {
+                store.putBoolean(key, isChecked);
+                Logs.add("功能 " + title + " = " + (isChecked ? "开" : "关"));
+                if (key.equals(Config.KEY_AUTO_FLOW)) {
+                    // 打开大肥鱼自动刷 = 默认连点赞、评论一起开。
+                    // 用户之后手动关掉那两个开关照样生效（这里只在「打开总开关」这一刻同步）。
+                    if (isChecked) {
+                        store.putBoolean(Config.KEY_FATFISH_LIKE, true);
+                        store.putBoolean(Config.KEY_FATFISH_COMMENT, true);
+                        Logs.add("大肥鱼自动刷：已同时打开自动点赞 / 自动评论");
+                    }
+                    // 重画一次，让下面两个开关立刻显示成「开」
+                    Runnable refresh = sDetailRefresh;
+                    if (refresh != null) {
+                        new android.os.Handler(android.os.Looper.getMainLooper())
+                                .postDelayed(refresh, 220L);
+                    }
+                }
+                if (key.equals(Config.KEY_ANTI_RECALL) && !isChecked) {
+                    // 关掉防撤回，聊天里已经画上去的「用户已撤回」也得马上消失，
+                    // 否则消息恢复成宿主的撤回态，角标还挂在那儿。
+                    com.doudi.module.hook.RecallBadge.clearAll();
+                }
+            }
+        });
+        row.addView(toggle, new LinearLayout.LayoutParams(dp(ctx, 46), dp(ctx, 28)));
+        return row;
+    }
+
+    /** 资产伪装入口行：右侧显示当前生效的方式。 */
+    /** 通用的「可点进去」的一行：标题 + 说明 + 右侧箭头。 */
+    private static View navRow(Context ctx, String title, String desc, Runnable action) {
+        LinearLayout row = new LinearLayout(ctx);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(ctx, 14), 0, dp(ctx, 14));
+        row.setOnClickListener(v -> action.run());
+
+        int icon = iconFor(title);
+        if (icon >= 0) {
+            LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(
+                    dp(ctx, 20), dp(ctx, 20));
+            iconLp.rightMargin = dp(ctx, 14);
+            row.addView(iconView(ctx, icon), iconLp);
+        }
+
+        LinearLayout text = new LinearLayout(ctx);
+        text.setOrientation(LinearLayout.VERTICAL);
+
+        TextView name = new TextView(ctx);
+        name.setText(title);
+        name.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        name.setTextColor(TEXT);
+        name.setTypeface(medium());
+        text.addView(name);
+
+        TextView sub = new TextView(ctx);
+        sub.setText(desc);
+        sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        sub.setTextColor(SUB);
+        sub.setLineSpacing(dp(ctx, 2), 1f);
+        sub.setPadding(0, dp(ctx, 4), 0, 0);
+        text.addView(sub);
+
+        LinearLayout.LayoutParams textLp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        row.addView(text, textLp);
+
+        TextView arrow = new TextView(ctx);
+        arrow.setText("›");
+        arrow.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
+        arrow.setTextColor(SUB);
+        row.addView(arrow);
+        return row;
+    }
+
+    // ---------------- 内容过滤的进阶规则 ----------------
+
+    /** 规则的摘要文本：没配就说没配，配了就报条数。 */
+    private static String describeRules(String raw, String emptyHint) {
+        int count = countRules(raw);
+        if (count == 0) {
+            return emptyHint + "（未设置）";
+        }
+        return "已设 " + count + " 条，点一下修改";
+    }
+
+    private static int countRules(String raw) {
+        if (raw == null || raw.trim().isEmpty()) {
+            return 0;
+        }
+        int count = 0;
+        for (String part : raw.split("[,，;；\\n]")) {
+            if (!part.trim().isEmpty()) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    /** 关键词 / 作者这类多行文本规则。 */
+    private static void textRuleDialog(Context ctx, Store store, String key,
+                                       String title, String hint) {
+        LinearLayout content = new LinearLayout(ctx);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(ctx, 20), dp(ctx, 8), dp(ctx, 20), dp(ctx, 8));
+
+        TextView label = new TextView(ctx);
+        label.setText(hint);
+        label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        label.setTextColor(SUB);
+        label.setLineSpacing(dp(ctx, 3), 1f);
+        label.setPadding(0, 0, 0, dp(ctx, 6));
+        content.addView(label);
+
+        EditText input = new EditText(ctx);
+        input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
+        input.setText(store.getString(key, ""));
+        input.setHint("每行一个");
+        input.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        input.setMinLines(3);
+        content.addView(input);
+
+        sheet(ctx, title, content, "清空", () -> {
+            store.putString(key, "");
+            Logs.add(title + "：已清空");
+        }, "保存", () -> {
+            String value = input.getText().toString().trim();
+            store.putString(key, value);
+            Logs.add(title + "：已保存 " + countRules(value) + " 条");
+        });
+    }
+
+    /** 最低点赞数。0 表示不过滤。 */
+    private static void numberRuleDialog(Context ctx, Store store) {
+        LinearLayout content = new LinearLayout(ctx);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(ctx, 20), dp(ctx, 8), dp(ctx, 20), dp(ctx, 8));
+
+        EditText input = numberField(ctx, content, "最低点赞数（0 表示不过滤）",
+                store.getInt(Config.KEY_FILTER_MIN_LIKE, 0),
+                "低于这个数字的作品会被自动划过。注意：新发布的视频点赞少，门槛别设太高。");
+
+        sheet(ctx, "最低点赞数", content, "取消", null, "确定", () -> {
+            int value = Math.max(0, parseInt(input, 0));
+            store.putInt(Config.KEY_FILTER_MIN_LIKE, value);
+            Logs.add("最低点赞数 = " + value);
+        });
+    }
+
+    /** 语音库：列出保存过的语音，点一下试听。 */
+    private static void voiceLibraryDialog(Context ctx, Store store, String source,
+                                           String title) {
+        LinearLayout content = new LinearLayout(ctx);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(ctx, 20), dp(ctx, 4), dp(ctx, 20), dp(ctx, 4));
+
+        java.util.List<String[]> all = com.doudi.module.hook.VoiceForwardHook.readIndex(ctx);
+        java.util.List<String[]> items = new java.util.ArrayList<>();
+        for (String[] it : all) {
+            // 旧索引没有来源列，统一算作会话语音，避免历史记录丢失。
+            String src = it.length >= 4 ? it[3] : "chat";
+            if (source.equals(src)) {
+                items.add(it);
+            }
+        }
+        if (items.isEmpty()) {
+            TextView empty = new TextView(ctx);
+            empty.setText("chat".equals(source)
+                    ? "还没有保存过会话语音。\n打开上面的「会话语音保存」后，长按聊天里的语音即可保存到这里。"
+                    : "还没有保存过评论语音。\n打开上面的「评论语音保存」后，长按评论区里的语音即可保存到这里。");
+            empty.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+            empty.setTextColor(SUB);
+            empty.setLineSpacing(dp(ctx, 4), 1f);
+            empty.setPadding(0, dp(ctx, 16), 0, dp(ctx, 16));
+            content.addView(empty);
+        } else {
+            TextView hint = new TextView(ctx);
+            hint.setText("共 " + items.size() + " 条，点一下试听，再点一次停止");
+            hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+            hint.setTextColor(SUB);
+            hint.setPadding(0, dp(ctx, 10), 0, dp(ctx, 6));
+            content.addView(hint);
+            int limit = Math.min(items.size(), 60);
+            for (int i = 0; i < limit; i++) {
+                content.addView(voiceRow(ctx, items.get(i)));
+                if (i != limit - 1) {
+                    content.addView(divider(ctx));
+                }
+            }
+        }
+
+        final android.app.Dialog dialog = sheet(ctx, title, content, null, null, "关闭", null);
+        dialog.setOnDismissListener(d -> releaseVoicePlayer());
+    }
+
+    /**
+     * 关闭面板时释放播放器。
+     *
+     * 播放器是静态的，不释放会一直占着音频焦点和底层资源，
+     * 表现为关掉面板后别的声音变小或没声音。
+     */
+    private static void releaseVoicePlayer() {
+        try {
+            if (voicePlayer != null) {
+                voicePlayer.stop();
+                voicePlayer.release();
+            }
+        } catch (Throwable ignored) {
+        }
+        voicePlayer = null;
+        voicePlaying = null;
+    }
+
+    private static android.media.MediaPlayer voicePlayer;
+    private static String voicePlaying;
+
+    private static View voiceRow(Context ctx, String[] item) {
+        String playable = item[0];
+        String name = item[1];
+
+        LinearLayout row = new LinearLayout(ctx);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(ctx, 10), 0, dp(ctx, 10));
+
+        LinearLayout text = new LinearLayout(ctx);
+        text.setOrientation(LinearLayout.VERTICAL);
+
+        TextView title = new TextView(ctx);
+        title.setText(name);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        title.setTextColor(TEXT);
+        text.addView(title);
+
+        TextView path = new TextView(ctx);
+        path.setText(playable);
+        path.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        path.setTextColor(SUB);
+        path.setSingleLine(true);
+        path.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
+        path.setPadding(0, dp(ctx, 3), 0, 0);
+        text.addView(path);
+
+        row.addView(text, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView play = new TextView(ctx);
+        play.setText("▶");
+        play.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
+        play.setTextColor(0xFFFE2C55);
+        play.setPadding(dp(ctx, 10), 0, dp(ctx, 4), 0);
+        row.addView(play);
+
+        row.setOnClickListener(v -> {
+            try {
+                if (voicePlayer != null && playable.equals(voicePlaying)) {
+                    voicePlayer.stop();
+                    voicePlayer.release();
+                    voicePlayer = null;
+                    voicePlaying = null;
+                    play.setText("▶");
+                    return;
+                }
+                if (voicePlayer != null) {
+                    voicePlayer.release();
+                    voicePlayer = null;
+                }
+                voicePlayer = new android.media.MediaPlayer();
+                if (playable.startsWith("content://")) {
+                    voicePlayer.setDataSource(ctx, android.net.Uri.parse(playable));
+                } else {
+                    voicePlayer.setDataSource(playable);
+                }
+                voicePlayer.prepare();
+                voicePlayer.start();
+                voicePlaying = playable;
+                play.setText("■");
+                voicePlayer.setOnCompletionListener(mp -> {
+                    play.setText("▶");
+                    voicePlaying = null;
+                });
+            } catch (Throwable t) {
+                play.setText("▶");
+                voicePlaying = null;
+                android.widget.Toast.makeText(ctx, "无法播放：" + t.getClass().getSimpleName(),
+                        android.widget.Toast.LENGTH_SHORT).show();
+            }
+        });
+        return row;
+    }
+
+    private static View balanceRow(Context ctx, Store store) {
+        LinearLayout row = new LinearLayout(ctx);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(ctx, 15), 0, dp(ctx, 15));
+        row.setOnClickListener(v -> balanceDialog(ctx, store));
+
+        LinearLayout text = new LinearLayout(ctx);
+        text.setOrientation(LinearLayout.VERTICAL);
+
+        LinearLayout titleRow = new LinearLayout(ctx);
+        titleRow.setOrientation(LinearLayout.HORIZONTAL);
+        titleRow.setGravity(Gravity.CENTER_VERTICAL);
+        TextView name = new TextView(ctx);
+        name.setText("资产伪装");
+        name.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        name.setTypeface(medium());
+        name.setTextColor(TEXT);
+        titleRow.addView(name);
+
+        TextView gear = new TextView(ctx);
+        gear.setText("⚙");
+        gear.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        gear.setTextColor(SUB);
+        gear.setPadding(dp(ctx, 8), 0, 0, 0);
+        titleRow.addView(gear);
+        text.addView(titleRow);
+
+        TextView sub = new TextView(ctx);
+        sub.setText("钱包总资产显示成自定义金额");
+        sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        sub.setTextColor(SUB);
+        sub.setMaxLines(1);
+        sub.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        text.addView(sub);
+        row.addView(text, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView state = new TextView(ctx);
+        state.setText(balanceState(store));
+        state.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        state.setTextColor(balanceEnabled(store) ? ACCENT : SUB);
+        state.setSingleLine(true);
+        state.setPadding(dp(ctx, 8), 0, 0, 0);
+        row.addView(state);
+
+        TextView arrow = new TextView(ctx);
+        arrow.setText(" ›");
+        arrow.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
+        arrow.setTextColor(HINT);
+        row.addView(arrow);
+        return row;
+    }
+
+    private static boolean balanceEnabled(Store store) {
+        return store.getLong(Config.KEY_ASSET_CHANGE, -1L) >= 0
+                || store.getLong(Config.KEY_ASSET_INCOME, -1L) >= 0
+                || store.getLong(Config.KEY_ASSET_REDPACKET, -1L) >= 0
+                || store.getLong(Config.KEY_BALANCE_FIXED, -1L) >= 0
+                || store.getLong(Config.KEY_BALANCE_OFFSET, 0L) != 0L;
+    }
+
+    private static String balanceState(Store store) {
+        // 分项优先：填了明细就显示三者之和，跟页面上的总资产对得上。
+        long change = store.getLong(Config.KEY_ASSET_CHANGE, -1L);
+        long income = store.getLong(Config.KEY_ASSET_INCOME, -1L);
+        long redPacket = store.getLong(Config.KEY_ASSET_REDPACKET, -1L);
+        if (change >= 0 || income >= 0 || redPacket >= 0) {
+            long sum = Math.max(0, change) + Math.max(0, income) + Math.max(0, redPacket);
+            return "总资产 " + money(sum);
+        }
+        long fixed = store.getLong(Config.KEY_BALANCE_FIXED, -1L);
+        if (fixed >= 0) {
+            return "固定 " + money(fixed);
+        }
+        long offset = store.getLong(Config.KEY_BALANCE_OFFSET, 0L);
+        if (offset != 0) {
+            return (offset > 0 ? "+" : "-") + money(Math.abs(offset));
+        }
+        return "未开启";
+    }
+
+    private static String money(long cents) {
+        return java.math.BigDecimal.valueOf(cents).movePointLeft(2)
+                .setScale(2, java.math.RoundingMode.HALF_UP).toPlainString();
+    }
+
+    /**
+     * 资产伪装设置。照微 X 的思路但按抖音改：
+     *  - 固定余额：填了就以它为准，钱包显示的值永远是这个数；
+     *  - 实时增减：不填固定值时生效，真实余额加上偏移量，红包进出后显示值跟着变；
+     *  - 两个都为空 = 关闭。
+     */
+    private static void balanceDialog(Context ctx, Store store) {
+        LinearLayout content = new LinearLayout(ctx);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(ctx, 20), dp(ctx, 4), dp(ctx, 20), dp(ctx, 4));
+
+        long change = store.getLong(Config.KEY_ASSET_CHANGE, -1L);
+        long income = store.getLong(Config.KEY_ASSET_INCOME, -1L);
+        long redPacket = store.getLong(Config.KEY_ASSET_REDPACKET, -1L);
+        long fixed = store.getLong(Config.KEY_BALANCE_FIXED, -1L);
+        long offset = store.getLong(Config.KEY_BALANCE_OFFSET, 0L);
+        boolean follow = store.getBoolean(Config.KEY_BALANCE_FOLLOW, true);
+
+        // ---- 总资产（自动求和，只读）----
+        TextView totalLabel = new TextView(ctx);
+        totalLabel.setText("总资产（= 下面三项之和，自动计算）");
+        totalLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        totalLabel.setTextColor(SUB);
+        totalLabel.setPadding(0, dp(ctx, 10), 0, 0);
+        content.addView(totalLabel);
+
+        final TextView totalView = new TextView(ctx);
+        totalView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 26);
+        totalView.setTextColor(TEXT);
+        totalView.setTypeface(medium());
+        // 显式左对齐 + 去掉字体额外留白：否则默认的 includeFontPadding / 内边距
+        // 会让这行金额比上面的标签往右、往下各偏几像素，看着就是"数字没对齐"。
+        totalView.setGravity(Gravity.START);
+        totalView.setIncludeFontPadding(false);
+        totalView.setPadding(0, dp(ctx, 6), 0, dp(ctx, 6));
+        content.addView(totalView);
+
+        // ---- 三个分项 ----
+        EditText changeInput = itemField(ctx, content, "抖音零钱", "例如 5.00", change);
+        EditText incomeInput = itemField(ctx, content, "我的收入", "例如 3.00", income);
+        EditText redPacketInput = itemField(ctx, content, "活动红包", "例如 2.00", redPacket);
+
+        // 输入即刷新总资产，让用户边填边看到结果。
+        android.text.TextWatcher watcher = new android.text.TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence s, int a, int b, int c) {
+            }
+
+            @Override
+            public void onTextChanged(CharSequence s, int a, int b, int c) {
+            }
+
+            @Override
+            public void afterTextChanged(android.text.Editable s) {
+                long sum = Math.max(0, parseCents(changeInput, -1L))
+                        + Math.max(0, parseCents(incomeInput, -1L))
+                        + Math.max(0, parseCents(redPacketInput, -1L));
+                totalView.setText(money(sum));
+            }
+        };
+        changeInput.addTextChangedListener(watcher);
+        incomeInput.addTextChangedListener(watcher);
+        redPacketInput.addTextChangedListener(watcher);
+        // 初始化一次
+        long initSum = Math.max(0, change) + Math.max(0, income) + Math.max(0, redPacket);
+        totalView.setText(money(initSum));
+
+        // ---- 旧的「固定值 / 偏移」收纳成高级选项 ----
+        TextView advLabel = new TextView(ctx);
+        advLabel.setText("高级：不填明细时，也可以直接指定总资产或做加减");
+        advLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        advLabel.setTextColor(SUB);
+        advLabel.setPadding(0, dp(ctx, 18), 0, 0);
+        content.addView(advLabel);
+
+        TextView fixedLabel = new TextView(ctx);
+        fixedLabel.setText("固定总资产（留空 = 不用）");
+        fixedLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        fixedLabel.setTextColor(SUB);
+        fixedLabel.setPadding(0, dp(ctx, 8), 0, 0);
+        content.addView(fixedLabel);
+
+        EditText fixedInput = new EditText(ctx);
+        fixedInput.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
+        fixedInput.setHint("例如 8888.88");
+        fixedInput.setText(fixed >= 0 ? money(fixed) : "");
+        fixedInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        fixedInput.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        fixedInput.setPadding(0, fixedInput.getPaddingTop(), 0, fixedInput.getPaddingBottom());
+        fixedInput.setIncludeFontPadding(false);
+        content.addView(fixedInput);
+
+        TextView offsetLabel = new TextView(ctx);
+        offsetLabel.setText("在真实余额上增减（留空 = 不用）");
+        offsetLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        offsetLabel.setTextColor(SUB);
+        offsetLabel.setPadding(0, dp(ctx, 12), 0, 0);
+        content.addView(offsetLabel);
+
+        EditText offsetInput = new EditText(ctx);
+        offsetInput.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL
+                | InputType.TYPE_NUMBER_FLAG_SIGNED);
+        offsetInput.setHint("例如 +5000 或 -200");
+        offsetInput.setText(offset != 0 ? (offset > 0 ? "+" : "-") + money(Math.abs(offset)) : "");
+        offsetInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        offsetInput.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        offsetInput.setPadding(0, offsetInput.getPaddingTop(), 0, offsetInput.getPaddingBottom());
+        offsetInput.setIncludeFontPadding(false);
+        content.addView(offsetInput);
+
+        LinearLayout followRow = new LinearLayout(ctx);
+        followRow.setOrientation(LinearLayout.HORIZONTAL);
+        followRow.setGravity(Gravity.CENTER_VERTICAL);
+        followRow.setPadding(0, dp(ctx, 12), 0, 0);
+        LinearLayout followText = new LinearLayout(ctx);
+        followText.setOrientation(LinearLayout.VERTICAL);
+        TextView followTitle = new TextView(ctx);
+        followTitle.setText("跟随真实余额变化");
+        followTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        followTitle.setTextColor(TEXT);
+        followText.addView(followTitle);
+        TextView followDesc = new TextView(ctx);
+        followDesc.setText("仅对上面的「增减」有效；填了明细时以明细为准");
+        followDesc.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        followDesc.setTextColor(SUB);
+        followText.addView(followDesc);
+        followRow.addView(followText, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        SwitchView followSwitch = new SwitchView(ctx, follow);
+        followRow.addView(followSwitch);
+        content.addView(followRow);
+
+        TextView note = new TextView(ctx);
+        note.setText("生效范围：钱包首页的「总资产」，以及总资产详情页的"
+                + "「我的资产」「抖音零钱」「我的收入」「活动红包」。"
+                + "明细填了就以明细为准，总资产自动等于三项之和，页面上永远对得上账。"
+                + "只改显示，不影响真实资产、不能提现。");
+        note.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        note.setTextColor(SUB);
+        note.setLineSpacing(dp(ctx, 3), 1f);
+        note.setPadding(0, dp(ctx, 14), 0, 0);
+        content.addView(note);
+
+        sheet(ctx, "资产伪装", content, "关闭伪装", () -> {
+            store.putLong(Config.KEY_ASSET_CHANGE, -1L);
+            store.putLong(Config.KEY_ASSET_INCOME, -1L);
+            store.putLong(Config.KEY_ASSET_REDPACKET, -1L);
+            store.putLong(Config.KEY_BALANCE_FIXED, -1L);
+            store.putLong(Config.KEY_BALANCE_OFFSET, 0L);
+            Config.resetBalanceBase();
+            try {
+                com.doudi.module.hook.BalanceMask.refresh();
+            } catch (Throwable ignored) {
+            }
+            Logs.add("资产伪装已关闭");
+            Toast.makeText(ctx, "已关闭，刷新钱包页生效", Toast.LENGTH_SHORT).show();
+        }, "保存", () -> {
+            long newChange = parseCents(changeInput, -1L);
+            long newIncome = parseCents(incomeInput, -1L);
+            long newRedPacket = parseCents(redPacketInput, -1L);
+            long newFixed = parseCents(fixedInput, -1L);
+            long newOffset = parseCents(offsetInput, 0L);
+
+            store.putLong(Config.KEY_ASSET_CHANGE, newChange);
+            store.putLong(Config.KEY_ASSET_INCOME, newIncome);
+            store.putLong(Config.KEY_ASSET_REDPACKET, newRedPacket);
+            boolean useItems = newChange >= 0 || newIncome >= 0 || newRedPacket >= 0;
+            store.putLong(Config.KEY_BALANCE_FIXED, useItems ? -1L : newFixed);
+            store.putLong(Config.KEY_BALANCE_OFFSET, useItems ? 0L : newOffset);
+            store.putBoolean(Config.KEY_BALANCE_FOLLOW, followSwitch.isChecked());
+            Config.resetBalanceBase();
+
+            long sum = Math.max(0, newChange) + Math.max(0, newIncome)
+                    + Math.max(0, newRedPacket);
+            Logs.add("资产伪装：零钱=" + (newChange < 0 ? "不动" : money(newChange))
+                    + " 收入=" + (newIncome < 0 ? "不动" : money(newIncome))
+                    + " 红包=" + (newRedPacket < 0 ? "不动" : money(newRedPacket))
+                    + " → 总资产=" + money(sum));
+            try {
+                com.doudi.module.hook.BalanceMask.refresh();
+            } catch (Throwable ignored) {
+            }
+            Toast.makeText(ctx, "已保存：总资产 " + money(sum), Toast.LENGTH_SHORT).show();
+        });
+    }
+
+    private static EditText itemField(Context ctx, LinearLayout parent,
+                                     String title, String hint, long fen) {
+        TextView label = new TextView(ctx);
+        label.setText(title);
+        label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        label.setTextColor(TEXT);
+        label.setPadding(0, dp(ctx, 10), 0, 0);
+        parent.addView(label);
+
+        EditText input = new EditText(ctx);
+        input.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
+        input.setHint(hint);
+        input.setText(fen >= 0 ? money(fen) : "");
+        input.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        // EditText 自带左右 4dp 内边距 + 默认居中留白，放大字号后
+        // 输入的数字会比上面的标签明显右移，这里统一压到左边缘。
+        input.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        input.setPadding(0, input.getPaddingTop(), 0, input.getPaddingBottom());
+        input.setIncludeFontPadding(false);
+        parent.addView(input);
+        return input;
+    }
+
+    /** 把「8888.88 / +500 / -200」解析成分，空串或非法值返回 def。 */
+    private static long parseCents(EditText input, long def) {
+        String text = input.getText() == null ? "" : input.getText().toString().trim();
+        if (text.isEmpty()) {
+            return def;
+        }
+        try {
+            return new java.math.BigDecimal(text.replace(",", ""))
+                    .movePointRight(2)
+                    .setScale(0, java.math.RoundingMode.HALF_UP)
+                    .longValueExact();
+        } catch (Throwable t) {
+            Logs.error("余额输入不合法: " + text);
+            return def;
+        }
+    }
+
+    /** 状态卡底部的小列：上标签、下数值。 */
+    private static View metaColumn(Context ctx, String label, String value, int valueColor) {
+        return metaColumn(ctx, label, value, valueColor, SUB);
+    }
+
+    /** 带标签色的版本：英雄卡上底色是彩色，标签不能再用 SUB。 */
+    private static View metaColumn(Context ctx, String label, String value,
+                                   int valueColor, int labelColor) {
+        LinearLayout col = new LinearLayout(ctx);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setPadding(0, dp(ctx, 12), 0, dp(ctx, 2));
+
+        TextView name = new TextView(ctx);
+        name.setText(label);
+        name.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        name.setTextColor(labelColor);
+        col.addView(name);
+
+        TextView text = new TextView(ctx);
+        text.setText(value);
+        text.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        text.setTextColor(valueColor);
+        text.setTypeface(medium());
+        text.setPadding(0, dp(ctx, 3), 0, 0);
+        col.addView(text);
+        return col;
+    }
+
+    /** 分类列表里那一行摘要。 */
+    private static String moneySummary() {
+        long today = com.doudi.module.util.MoneyStats.todayFen("rp");
+        long total = com.doudi.module.util.MoneyStats.totalFen("rp");
+        int count = com.doudi.module.util.MoneyStats.count("rp");
+        if (count == 0) {
+            return "还没有记录，领到红包后自动统计";
+        }
+        return "今日 " + com.doudi.module.util.MoneyStats.yuan(today)
+                + " · 累计 " + com.doudi.module.util.MoneyStats.yuan(total)
+                + " · " + count + " 笔";
+    }
+
+    /** 金额明细弹窗：红包 / 转账各自今日、累计、笔数、最近一笔。 */
+    private static void moneyDialog(Context ctx) {
+        com.doudi.module.util.MoneyStats.init(ctx);
+        LinearLayout content = new LinearLayout(ctx);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(ctx, 20), dp(ctx, 8), dp(ctx, 20), dp(ctx, 8));
+
+        addMoneyBlock(ctx, content, "红包", "rp");
+        addMoneyBlock(ctx, content, "转账", "tf");
+
+        TextView tip = new TextView(ctx);
+        tip.setText("只统计本机领到的金额，数据来自领取回执；换设备或清数据会重新开始。"
+                + "在模块 App 里打开时读不到抖音沙盒，显示为 0。");
+        tip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        tip.setTextColor(SUB);
+        tip.setLineSpacing(dp(ctx, 3), 1f);
+        tip.setPadding(0, dp(ctx, 10), 0, 0);
+        content.addView(tip);
+
+        sheet(ctx, "金额统计", content, "关闭", null, "清零", () -> {
+            com.doudi.module.util.MoneyStats.reset();
+            Logs.add("金额统计已清零");
+        });
+    }
+
+    private static void addMoneyBlock(Context ctx, LinearLayout parent, String label, String kind) {
+        long today = com.doudi.module.util.MoneyStats.todayFen(kind);
+        long total = com.doudi.module.util.MoneyStats.totalFen(kind);
+        int count = com.doudi.module.util.MoneyStats.count(kind);
+        String last = com.doudi.module.util.MoneyStats.lastLine(kind);
+
+        LinearLayout block = new LinearLayout(ctx);
+        block.setOrientation(LinearLayout.VERTICAL);
+        block.setPadding(0, dp(ctx, 10), 0, dp(ctx, 10));
+
+        TextView title = new TextView(ctx);
+        title.setText(label);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        title.setTextColor(TEXT);
+        title.setTypeface(medium());
+        block.addView(title);
+
+        TextView todayView = new TextView(ctx);
+        todayView.setText("今日 " + com.doudi.module.util.MoneyStats.yuan(today));
+        todayView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        todayView.setTextColor(ACCENT);
+        todayView.setPadding(0, dp(ctx, 6), 0, 0);
+        block.addView(todayView);
+
+        TextView totalView = new TextView(ctx);
+        totalView.setText("累计 " + com.doudi.module.util.MoneyStats.yuan(total)
+                + " · " + count + " 笔");
+        totalView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        totalView.setTextColor(SUB);
+        totalView.setPadding(0, dp(ctx, 3), 0, 0);
+        block.addView(totalView);
+
+        TextView lastView = new TextView(ctx);
+        lastView.setText(last.isEmpty() ? "最近一笔：暂无" : "最近一笔：" + last);
+        lastView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        lastView.setTextColor(HINT);
+        lastView.setPadding(0, dp(ctx, 3), 0, 0);
+        block.addView(lastView);
+
+        parent.addView(block);
+    }
+
+    private static View disabledRow(Context ctx, String title, String desc) {
+        LinearLayout row = new LinearLayout(ctx);
+        row.setOrientation(LinearLayout.VERTICAL);
+        row.setPadding(0, dp(ctx, 15), 0, dp(ctx, 15));
+        row.setAlpha(0.5f);
+
+        TextView name = new TextView(ctx);
+        name.setText(title);
+        name.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        name.setTextColor(TEXT);
+        name.setTypeface(medium());
+        row.addView(name);
+
+        TextView sub = new TextView(ctx);
+        sub.setText(desc);
+        sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        sub.setTextColor(SUB);
+        row.addView(sub);
+        return row;
+    }
+
+    /** 红包延迟区间（私聊 / 群聊各一组），参考 WCX 的参数弹窗。 */
+    private static void redPacketDialog(Context ctx, Store store) {
+        LinearLayout content = new LinearLayout(ctx);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(ctx, 20), dp(ctx, 8), dp(ctx, 20), dp(ctx, 8));
+
+        EditText privateMin = numberField(ctx, content, "私聊最小延迟（毫秒）",
+                store.getInt(Config.KEY_DELAY_MIN_PRIVATE, 200), "随机延迟下限，内置最小保护 100ms");
+        EditText privateMax = numberField(ctx, content, "私聊最大延迟（毫秒）",
+                store.getInt(Config.KEY_DELAY_MAX_PRIVATE, 500), "实际在 [最小, 最大] 区间随机");
+        EditText groupMin = numberField(ctx, content, "群聊最小延迟（毫秒）",
+                store.getInt(Config.KEY_DELAY_MIN_GROUP, 300), "群聊红包的随机下限");
+        EditText groupMax = numberField(ctx, content, "群聊最大延迟（毫秒）",
+                store.getInt(Config.KEY_DELAY_MAX_GROUP, 800), "群聊红包的随机上限");
+
+        sheet(ctx, "自动抢红包", content, "取消", null, "确定", () -> {
+            store.putInt(Config.KEY_DELAY_MIN_PRIVATE, parseInt(privateMin, 200));
+            store.putInt(Config.KEY_DELAY_MAX_PRIVATE, parseInt(privateMax, 500));
+            store.putInt(Config.KEY_DELAY_MIN_GROUP, parseInt(groupMin, 300));
+            store.putInt(Config.KEY_DELAY_MAX_GROUP, parseInt(groupMax, 800));
+            Logs.add("保存红包延迟 私聊[" + parseInt(privateMin, 200) + "," + parseInt(privateMax, 500)
+                    + "] 群聊[" + parseInt(groupMin, 300) + "," + parseInt(groupMax, 800) + "]");
+        });
+    }
+
+    /**
+     * 广告模式设置：停留时长 + 是否只盯 0.01。
+     *
+     * <p>把「只盯 0.01」做成开关而不是写死：有人只想要 0.01，
+     * 也有人想先把所有广告都看完，把广告偏好整体养起来。
+     */
+    private static void adModeDialog(Context ctx, Store store) {
+        LinearLayout content = new LinearLayout(ctx);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(ctx, 20), dp(ctx, 8), dp(ctx, 20), dp(ctx, 4));
+
+        EditText hold = numberField(ctx, content, "命中后停留（秒）",
+                store.getInt(Config.KEY_AD_HOLD, 10), "建议 8~15 秒：太短等于没看，太长纯浪费时间");
+
+        content.addView(toggleRow(ctx, store, Config.KEY_AD_ONLY_CHEAP, "只盯 0.01 这类低价广告",
+                "关掉则所有广告都停下来看完", null));
+
+        TextView tip = new TextView(ctx);
+        tip.setText("说明：抖音推哪条广告由服务端竞价决定，客户端没有「强制刷出」的开关。"
+                + "这个模式做的是把停留时间集中在广告上——遇到目标广告完整看完、"
+                + "其它内容快速放过，同类广告后续出现的概率才会变高。"
+                + "同时它会把你刷到的 0.01 广告记进「0.01 广告记录」，方便事后回看。");
+        tip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+        tip.setTextColor(SUB);
+        tip.setLineSpacing(dp(ctx, 3), 1f);
+        tip.setPadding(0, dp(ctx, 12), 0, 0);
+        content.addView(tip);
+
+        sheet(ctx, "广告模式", content, "取消", null, "保存", () -> {
+            int seconds = Math.max(3, Math.min(60, parseInt(hold, 10)));
+            store.putInt(Config.KEY_AD_HOLD, seconds);
+            Logs.add("广告模式：停留 " + seconds + " 秒 · 只盯0.01="
+                    + store.getBoolean(Config.KEY_AD_ONLY_CHEAP, true));
+        });
+    }
+
+    /** 悬浮球点击时调用：直接弹出「会话大肥鱼」设置。 */
+    public static void showSessionReplyDialog(android.content.Context ctx) {
+        try {
+            if (ctx instanceof Activity) {
+                groupReplyDialog(ctx, new com.doudi.module.hook.HostStore((Activity) ctx));
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /**
+     * 消息列表页那个按钮：逐群开关。
+     *
+     * <p>不是一个笼统的「回所有群」，而是把见过的会话全列出来，每个群一个开关，
+     * 想回哪个拨哪个。开关是即时写入的，没有保存。
+     */
+    public static void showGlobalReplyDialog(final android.content.Context ctx) {
+        LinearLayout content = new LinearLayout(ctx);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(ctx, 22), 0, dp(ctx, 22), dp(ctx, 6));
+
+        TextView title = new TextView(ctx);
+        title.setText("大肥鱼 · 按群开关");
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 19);
+        title.setTextColor(TEXT);
+        title.setTypeface(medium());
+        content.addView(title);
+
+        TextView hint = new TextView(ctx);
+        hint.setText("拨开的群才会自动回复，私聊不参与。");
+        hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        hint.setTextColor(SUB);
+        hint.setPadding(0, dp(ctx, 4), 0, dp(ctx, 8));
+        content.addView(hint);
+
+        final java.util.Set<String> allow =
+                new java.util.LinkedHashSet<>(Config.fatFishSessionAllow());
+        java.util.Map<String, String> seen = Config.fatFishSeenSessions();
+        java.util.List<java.util.Map.Entry<String, String>> entries =
+                new java.util.ArrayList<>(seen.entrySet());
+        java.util.Collections.reverse(entries);   // 最近活跃的排前面
+
+        if (entries.isEmpty()) {
+            TextView empty = new TextView(ctx);
+            empty.setText("还没有记录到群。先去各个群里待一会儿（有新消息进来就会被记下），"
+                    + "再回来这里就能逐个开。");
+            empty.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+            empty.setTextColor(SUB);
+            empty.setLineSpacing(dp(ctx, 3), 1f);
+            content.addView(empty);
+        }
+
+        final java.util.Set<String> shownNames = new java.util.HashSet<>();
+        for (java.util.Map.Entry<String, String> entry : entries) {
+            final String id = entry.getKey();
+            String rawName = entry.getValue();
+            // 之前标题识别抓到过群简介（"互粉伙伴计划"这类），这种明显不是名字的
+            // 直接退回 id 尾号，避免列表里一堆同名。
+            boolean bogus = rawName == null || rawName.trim().length() < 2
+                    || rawName.equals("消息") || rawName.equals("首页")
+                    || rawName.contains("公告") || rawName.contains("简介")
+                    || rawName.contains("在线") || rawName.contains("高收益");
+            final String name = bogus ? "会话 " + tail(id) : rawName;
+            // 同名只留一条：之前名字被污染成同一个，列表里会重复好几行
+            if (!shownNames.add(name)) {
+                continue;
+            }
+            LinearLayout row = new LinearLayout(ctx);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(0, dp(ctx, 9), 0, dp(ctx, 9));
+
+            LinearLayout texts = new LinearLayout(ctx);
+            texts.setOrientation(LinearLayout.VERTICAL);
+            row.addView(texts, new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+            TextView nameView = new TextView(ctx);
+            nameView.setText(name);
+            nameView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+            nameView.setTextColor(TEXT);
+            nameView.setMaxLines(1);
+            nameView.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            texts.addView(nameView);
+
+            final ToggleSwitch toggle = new ToggleSwitch(ctx);
+            toggle.setChecked(allow.contains(id));
+            toggle.setOnChanged(checked -> {
+                if (checked) {
+                    allow.add(id);
+                } else {
+                    allow.remove(id);
+                }
+                Config.setFatFishSessionAllow(allow);
+                Logs.add("大肥鱼按群：" + name + " → " + (checked ? "开" : "关"));
+            });
+            row.addView(toggle, new LinearLayout.LayoutParams(dp(ctx, 48), dp(ctx, 28)));
+            content.addView(row);
+            content.addView(divider(ctx));
+        }
+
+        // 频率
+        TextView rateLabel = new TextView(ctx);
+        rateLabel.setText("回复频率");
+        rateLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        rateLabel.setTextColor(SUB);
+        rateLabel.setPadding(0, dp(ctx, 12), 0, dp(ctx, 8));
+        content.addView(rateLabel);
+
+        LinearLayout chipRow = new LinearLayout(ctx);
+        chipRow.setOrientation(LinearLayout.HORIZONTAL);
+        final String[] names = {"每条都回", "三到五条回一次", "十几条回一次"};
+        final TextView[] chips = new TextView[names.length];
+        for (int i = 0; i < names.length; i++) {
+            final int value = i;
+            TextView chip = new TextView(ctx);
+            chip.setText(names[i]);
+            chip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+            chip.setGravity(Gravity.CENTER);
+            chip.setPadding(dp(ctx, 6), dp(ctx, 11), dp(ctx, 6), dp(ctx, 11));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            lp.rightMargin = dp(ctx, 8);
+            chip.setLayoutParams(lp);
+            chips[i] = chip;
+            chip.setOnClickListener(v -> {
+                Config.putIntFor(Config.KEY_FATFISH_GROUP_RATE, value);
+                for (int k = 0; k < chips.length; k++) {
+                    styleChip(chips[k], k == value);
+                }
+            });
+            chipRow.addView(chip);
+        }
+        for (int k = 0; k < chips.length; k++) {
+            styleChip(chips[k], k == Config.fatFishGroupRate());
+        }
+        content.addView(chipRow);
+
+        TextView tip = new TextView(ctx);
+        tip.setText("自动回复需要停在该群里才能发出去；不在那个群时会跳过，不会发错会话。");
+        tip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+        tip.setTextColor(SUB);
+        tip.setLineSpacing(dp(ctx, 3), 1f);
+        tip.setPadding(0, dp(ctx, 14), 0, dp(ctx, 4));
+        content.addView(tip);
+
+        sheet(ctx, "", content, null, null, null, null);
+    }
+
+    /** 会话大肥鱼（聊天页）：照旧版的样式 —— 状态 + 在本群开启 + 频率胶囊 + 取消/保存。 */
+    private static void groupReplyDialog(Context ctx, Store store) {
+        LinearLayout content = new LinearLayout(ctx);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(ctx, 22), dp(ctx, 8), dp(ctx, 22), dp(ctx, 4));
+
+        final String currentId = com.doudi.module.hook.GroupAutoReply.currentConversationId();
+        String resolved = com.doudi.module.hook.GroupAutoReply.currentSessionLabel(ctx);
+        final String label = (resolved == null || resolved.isEmpty())
+                ? (currentId == null ? "当前会话" : "会话 " + tail(currentId))
+                : resolved;
+        final boolean group = com.doudi.module.hook.GroupAutoReply.currentIsGroupOnPage(ctx);
+        final boolean[] enabled = {currentId != null
+                && Config.fatFishSessionAllow().contains(currentId)};
+
+        if (currentId == null || currentId.isEmpty()) {
+            TextView tip = new TextView(ctx);
+            tip.setText("还没收到这个会话的消息，先等一条新消息进来，再回来开启。");
+            tip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+            tip.setTextColor(SUB);
+            content.addView(tip);
+            sheet(ctx, "会话大肥鱼", content, "关闭", null, null, null);
+            return;
+        }
+
+        final TextView state = new TextView(ctx);
+        state.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        state.setPadding(0, dp(ctx, 6), 0, dp(ctx, 14));
+        state.setText(enabled[0] ? "已开启 · 只回这个" + (group ? "群" : "会话") : "未开启");
+        state.setTextColor(enabled[0] ? ACCENT : SUB);
+        content.addView(state);
+
+        content.addView(navRow(ctx, "在本群开启", label + " · 点一下切换",
+                () -> {
+                    enabled[0] = !enabled[0];
+                    state.setText(enabled[0] ? "已开启 · 只回这个" + (group ? "群" : "会话") : "未开启");
+                    state.setTextColor(enabled[0] ? ACCENT : SUB);
+                }));
+
+        final int[] rate = choiceRow(ctx, content, "回复频率",
+                new String[]{"每条都回", "三到五条回一次", "十几条回一次"},
+                Config.fatFishGroupRate());
+
+        TextView tip = new TextView(ctx);
+        tip.setText("每个群单独管：在哪个群开，就只回哪个群。\n"
+                + "触发时会在输入框填一句短话并点「发送」，所以要在群里停着。");
+        tip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+        tip.setTextColor(SUB);
+        tip.setLineSpacing(dp(ctx, 3), 1f);
+        tip.setPadding(0, dp(ctx, 10), 0, dp(ctx, 6));
+        content.addView(tip);
+
+        sheet(ctx, "会话大肥鱼", content, "取消", null, "保存", () -> {
+            java.util.Set<String> allow =
+                    new java.util.LinkedHashSet<>(Config.fatFishSessionAllow());
+            if (enabled[0]) {
+                allow.add(currentId);
+            } else {
+                allow.remove(currentId);
+            }
+            Config.setFatFishSessionAllow(allow);
+            store.putInt(Config.KEY_FATFISH_GROUP_RATE, rate[0]);
+            Logs.add("会话大肥鱼：" + label + " → " + (enabled[0] ? "开启" : "关闭"));
+        });
+    }
+}

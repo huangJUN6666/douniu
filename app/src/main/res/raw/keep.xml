@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    资源压缩白名单。
+    有几个图是运行时用 getIdentifier("fatfish_pet", "drawable", ...) 现拼名字取的，
+    编译器看不出被引用，shrinkResources 会把它们删掉，面板上就是一片空白。
+    这里整类保住，别再按单个文件名补。
+-->
+<resources xmlns:tools="http://schemas.android.com/tools"
+    tools:keep="@drawable/*,@string/app_name,@string/module_desc"
+    tools:discard="@null" />

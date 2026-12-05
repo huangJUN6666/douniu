@@ -1,0 +1,28 @@
+# 构建产物
+build/
+.gradle/
+*.apk
+*.aab
+*.dex
+
+# IDE / 本地配置
+.idea/
+*.iml
+local.properties
+.DS_Store
+
+# 调试日志
+*.log
+
+# 截图（README 用的图放 docs/ 才提交）
+*.png
+*.jpg
+*.jpeg
+!docs/**/*.png
+
+# 备份
+backups/
+
+# 临时文件
+*.tmp
+*.bak
