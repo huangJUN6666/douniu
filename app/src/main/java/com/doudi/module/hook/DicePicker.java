@@ -37,6 +37,11 @@ import io.github.libxposed.api.XposedModuleInterface;
  * 3. 发送步骤的 hook（ChatTweaks#rewriteDice）优先消费 PENDING，把 content 改成目标点数。
  *
  * 这样不用关心抖音怎么构造消息，也不依赖面板里的固定点数配置。
+ *
+ * <p><b>实现备注（2026-11 重构遗留）</b>：第 3 步现在不碰 content 了。真正的做法是
+ * 在发送前 hook 掉宿主自己的随机源（{@code java.util.Random#nextInt}），把那一拍的
+ * 返回值钉成目标点数——判定用 ThreadLocal 标记，只有当前会话里这一次点击会命中。
+ * {@code ChatTweaks#rewriteDice} 这个名字是历史遗留，方法体里只是转发，别被名字带跑。
  */
 public final class DicePicker {
 

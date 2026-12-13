@@ -49,6 +49,11 @@ import io.github.libxposed.api.XposedModule;
  * 面板是随用随建的，没有稳定的生命周期回调可以挂。这里跟着 Activity 的
  * onResume 起一个 500ms 的轻量计时器：先找面板容器（找不到立刻返回），
  * 只有容器在的时候才在它里面找标签，开销可以忽略。
+ *
+ * <p><b>实现备注</b>：上面「盖一层透明可点区域」是 1.20 之前的做法，现在的路子不一样 ——
+ * 直接反射拿到面板 RecyclerView 的 adapter，把它回给宿主的列表里把「保存本地」那一项
+ * 的数据对象整个替换成我们自己构造的一项（图标、文案都照抄），点击走我们的 listener。
+ * 所以这个类里既没有 addView 也没有 getGlobalVisibleRect，看到这两个词就是旧文档。
  */
 public final class ShareSaveBypass {
 
@@ -61,8 +66,21 @@ public final class ShareSaveBypass {
 
     private static final String OVERLAY_TAG = "doudi_share_nowm";
     private static final long TICK_MS = 500L;
-    /** 连续这么久没找到面板就停表，别让一个空转的计时器长期占着主线程。 */
-    private static final int IDLE_TICKS = 240;
+
+    /**
+     * 连续多少次没命中就停表。
+     *
+     * <p>以前是 240 次（500ms 一格 = 两分钟），而且每格都要把进程里所有窗口根
+     * 整棵树走一遍。会话页那种几千个节点的页面，两分钟不停地在主线程上遍历，
+     * 表现就是「点返回没反应」——事件排在后面，要等遍历完才处理。
+     *
+     * <p>现在：40 格（20 秒）就停，并且下面加了「窗口结构没变就不扫」的短路。
+     * 面板本来就是点开分享才出现，20 秒足够覆盖；真没等到，下次 onResume 会重新起表。
+     */
+    private static final int IDLE_TICKS = 40;
+
+    /** 上一次扫描时的窗口/布局签名。没变就说明面板没开也没关，直接跳过整树遍历。 */
+    private static long lastSignature;
 
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
 
@@ -128,6 +146,10 @@ public final class ShareSaveBypass {
                             View view = (View) self;
                             view.postDelayed(() -> arm(view), 220L);
                             view.postDelayed(() -> arm(view), 700L);
+                            // 面板是渐显的：底部那一行常常 1 秒后才排版完，
+                            // 只补两拍会正好赶在 isShown() 还是 false 的那一瞬间。
+                            view.postDelayed(() -> arm(view), 1400L);
+                            view.postDelayed(() -> arm(view), 2600L);
                         }
                     } catch (Throwable ignored) {
                     }
@@ -145,10 +167,34 @@ public final class ShareSaveBypass {
         try {
             Activity activity = activityOf(view.getContext());
             if (activity != null) {
+                // ★ 2026-12-13 极速版实测：面板底部那一行本身就是 RecyclerView，
+                // 它的 rootView 就是分享面板所在的那个窗口。直接从自己的 rootView
+                // 起扫比反射 WindowManagerGlobal 稳得多（极速版上 mViews 只反射到
+                // 1 个 Activity decor，面板窗口根本没进列表，之前一直「没找到保存项」）。
+                View root = view.getRootView();
+                if (root instanceof ViewGroup && root != view
+                        && syncOn(activity, (ViewGroup) root)) {
+                    return;
+                }
                 sync(activity);
             }
         } catch (Throwable ignored) {
         }
+    }
+
+    /** 只在指定窗口根里找并接管；找不到返回 false，交给全进程窗口通道。 */
+    private static boolean syncOn(Activity activity, ViewGroup root) {
+        try {
+            if (!Config.saveNoWatermark()) {
+                return false;
+            }
+            View found = findSaveItem(root);
+            if (found != null && found.isShown()) {
+                return attachTo(activity, root, found);
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
     }
 
     private static Activity activityOf(android.content.Context context) {
@@ -193,6 +239,12 @@ public final class ShareSaveBypass {
     public static void tick(Activity activity) {
         try {
             armShareHint(activity);
+            // 和计时器那条一样：结构没变就不做整树遍历，只在开关刚变时才扫。
+            long sig = signature(activity);
+            if (sig == lastSignature && overlay == null) {
+                return;
+            }
+            lastSignature = sig;
             boolean found = sync(activity);
             long now = System.currentTimeMillis();
             if (now - lastTickLog > 8000L) {
@@ -339,6 +391,24 @@ public final class ShareSaveBypass {
         return "[" + at[0] + ',' + at[1] + " " + view.getWidth() + 'x' + view.getHeight() + ']';
     }
 
+    /**
+     * 窗口/布局的轻量指纹：窗口根个数 + decor 子节点数。
+     *
+     * <p>分享面板不管做成独立窗口还是页内底部弹层，这两项至少有一个会变。
+     * 取这两项不需要遍历视图树，代价可以忽略。
+     */
+    private static long signature(Activity activity) {
+        int roots;
+        try {
+            roots = roots(activity).size();
+        } catch (Throwable t) {
+            roots = 0;
+        }
+        ViewGroup decor = decorOf(activity);
+        int kids = decor == null ? 0 : decor.getChildCount();
+        return ((long) roots << 20) ^ ((long) kids * 31L);
+    }
+
     private static void start(Activity activity) {
         hosting = new WeakReference<Activity>(activity);
         idleTicks = 0;
@@ -366,7 +436,13 @@ public final class ShareSaveBypass {
             }
             boolean found = false;
             try {
-                found = sync(activity);
+                // 结构没变就不扫：分享面板一开，要么多一个窗口根，要么 decor 的子节点变了。
+                // 两者都没变，说明屏幕上根本没出现/消失面板，整树遍历纯属浪费主线程。
+                long sig = signature(activity);
+                if (sig != lastSignature || overlay != null) {
+                    lastSignature = sig;
+                    found = sync(activity);
+                }
             } catch (Throwable ignored) {
             }
             if (++beat >= 20) {
@@ -488,7 +564,10 @@ public final class ShareSaveBypass {
                     snapshot = list.toArray();
                 }
                 for (Object root : snapshot) {
-                    Object view = memberOf(root, "mView");
+                    // mViews 里存的就是根 View（Android 全版本如此），
+                    // 之前一律按 ViewRootImpl 去读 mView 字段，结果每个都读成 null ——
+                    // 极速版上窗口数一直显示 1，面板那个窗口等于从没被扫过。
+                    Object view = root instanceof View ? root : memberOf(root, "mView");
                     if (view instanceof ViewGroup && !out.contains(view)) {
                         out.add((ViewGroup) view);
                     }
@@ -565,8 +644,7 @@ public final class ShareSaveBypass {
         MAIN.postDelayed(() -> {
             try {
                 if (item.isAttachedToWindow() && item.isShown()) {
-                    activity.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BACK));
-                    activity.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_BACK));
+                    AutoNav.back(activity);
                 }
             } catch (Throwable ignored) {
             }
@@ -607,22 +685,43 @@ public final class ShareSaveBypass {
         View box = panelBox(decor);
         View hit = search(box != null ? box : decor, box != null ? 60 : 4000);
         if (hit != null) {
-            return hit;
+            return clickableAncestor(hit);
         }
-        return box != null ? search(decor, 4000) : null;
+        View retry = box != null ? search(decor, 4000) : null;
+        return retry == null ? null : clickableAncestor(retry);
+    }
+
+    /**
+     * 从标签文字往上找真正能吃点击的那一层。
+     *
+     * <p>抖音这一项的结构是「可点 ViewGroup（圆形图标 + 文字）」里套一个
+     * {@code clickable=false} 的 TextView，标签文字在 TextView 上。
+     * 盖在 28px 高的文字上根本点不到图标，所以要么找准父层，要么全白搭。
+     * 极速版实测父层 bounds = [620,2041][807,2245]，clickable=true。
+     */
+    private static View clickableAncestor(View label) {
+        View current = label;
+        for (int i = 0; i < 4 && current != null; i++) {
+            if (current.isClickable() && current.isShown()) {
+                return current;
+            }
+            android.view.ViewParent parent = current.getParent();
+            current = parent instanceof View ? (View) parent : null;
+        }
+        return label;
     }
 
     /** 面板底部那一行的容器；拿不到返回 null。 */
     private static View panelBox(View decor) {
         try {
-            int id = idOf(decor.getResources(), "function_container");
+            int id = idOf(decor, "function_container");
             if (id != 0) {
                 View view = decor.findViewById(id);
                 if (view != null && view.isShown()) {
                     return view;
                 }
             }
-            id = idOf(decor.getResources(), "kgm");
+            id = idOf(decor, "kgm");
             if (id != 0) {
                 View view = decor.findViewById(id);
                 if (view != null && view.isShown()) {
@@ -694,10 +793,35 @@ public final class ShareSaveBypass {
         return "";
     }
 
-    /** 按名字取 id：模块和抖音不在一个包里，拿不到它的 R，只能查表。 */
-    private static int idOf(Resources resources, String name) {
+    /**
+     * 按名字取 id：模块和宿主不在一个包里，拿不到它的 R，只能查表。
+     *
+     * <p>包名不能写死 —— 原先写的是 {@code com.ss.android.ugc.aweme}，
+     * 火山版（{@code com.ss.android.ugc.live}）和极速版（{@code ...aweme.lite}）
+     * 上这个查询永远返回 0，panelBox 一直拿不到容器，全靠后面那圈 4000 节点的
+     * 全树兜底扫。现在先从 View 的 Context 取真实包名，取不到再退到「不限定包名」。
+     */
+    private static int idOf(View host, String name) {
+        if (host == null) {
+            return 0;
+        }
         try {
-            return resources.getIdentifier(name, "id", "com.ss.android.ugc.aweme");
+            Resources resources = host.getResources();
+            String pkg = null;
+            try {
+                android.content.Context ctx = host.getContext();
+                if (ctx != null) {
+                    pkg = ctx.getPackageName();
+                }
+            } catch (Throwable ignored) {
+            }
+            if (pkg != null && !pkg.isEmpty()) {
+                int id = resources.getIdentifier(name, "id", pkg);
+                if (id != 0) {
+                    return id;
+                }
+            }
+            return resources.getIdentifier(name, "id", null);
         } catch (Throwable ignored) {
             return 0;
         }

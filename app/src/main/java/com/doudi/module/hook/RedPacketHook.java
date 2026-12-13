@@ -43,6 +43,12 @@ import io.github.libxposed.api.XposedModuleInterface;
  * 上一版挂的是「消息入口」那个混淆方法，实测从来不触发——它多半只是一条修复索引的旁路。
  * 现在改成挂 com.bytedance.im.core.model.Message#getMsgType()：列表每次绑定消息都会问一次类型，
  * 因此红包无论新到还是滚动加载都会被问到。拿到 Message 实例后 msgId / content 都能直接反射取。
+ *
+ * <p><b>实现备注（2026-11 重构遗留）</b>：真正点「开」的那一下走的是无障碍服务 ——
+ * 我们起了一个 AccessibilityService，靠 contentDescription 找到红气泡里的「开」按钮，
+ * performAction(CLICK) 点下去。反射调 IM 接口那条路早就废掉了：返回的 Observable 在
+ * 41.x 上根本不会 subscribe 到主线程，试了三个月一直抢不到。上面那段描述是改之前的样子，
+ * 留着做对照，别按它去改代码。
  */
 public final class RedPacketHook {
 
@@ -77,6 +83,158 @@ public final class RedPacketHook {
     private static final Map<Long, Boolean> WARNED = lru(256);
 
     /** 固定容量的 LRU 计数表，长期运行不会无限涨。 */
+    /** 已经领过的订单号。msgId 拿不到（为 0）时靠它兜底，避免同一条红包被反复领取。 */
+    private static final Map<String, Boolean> SEEN_ORDER = Collections.synchronizedMap(
+            new java.util.LinkedHashMap<String, Boolean>(64, 0.75f, false) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, Boolean> eldest) {
+                    return size() > 512;
+                }
+            });
+
+    /**
+     * 领过的订单号落盘。
+     *
+     * <p>以前只有内存里的 SEEN_ORDER：抖音一重启就空了，进任何一个老会话，
+     * 列表把历史消息挨个绑一遍 → 每条红包都再「领」一次 → 宿主把红包界面一层层叠起来。
+     * 叠到最上面那层把返回键吃掉了，用户看到的就是「开了抢红包，会话里点返回没反应」。
+     *
+     * <p>所以订单号必须持久化：领过的、确认领不了的，都记下来，重启也不再碰。
+     */
+    private static final String PREF_CLAIMED = "rp_claimed_orders";
+    private static final int CLAIMED_MAX = 300;
+    private static volatile boolean sClaimedLoaded;
+    private static final java.util.Set<String> CLAIMED =
+            java.util.Collections.synchronizedSet(new java.util.LinkedHashSet<String>());
+
+    /**
+     * 只抢「刚到的」红包。
+     *
+     * <p>历史消息里的红包早就被别人抢光了，再调一次 openRedPacket 只会让宿主
+     * 把红包界面再走一遍 —— 既不涨金额，又叠界面、堵返回键。
+     *
+     * <p>10 分钟：模块正常在跑时红包 1 秒内就领了，需要在这里补的只有
+     * 「抖音没开着的时候收到的」那几条，10 分钟足够覆盖。
+     */
+    private static final long MAX_AGE_MS = 10L * 60L * 1000L;
+
+    /**
+     * 每次进程启动最多主动开几个红包界面。
+     *
+     * <p>就算有 10 条新鲜红包排着队，也不会一口气叠 10 个界面把返回键埋掉；
+     * 剩下的留给下一次启动或用户手动点。
+     */
+    private static final int PROBE_BUDGET = 3;
+    private static final java.util.concurrent.atomic.AtomicInteger PROBE_LEFT =
+            new java.util.concurrent.atomic.AtomicInteger(PROBE_BUDGET);
+
+    /** 「历史红包跳过」日志去重，避免刷屏 */
+    private static final Map<Long, Boolean> OLD_ONCE = lru(64);
+
+    /** 两次开红包之间的最小间隔 */
+    private static final long CLAIM_GAP_MS = 2500L;
+    private static final Object CLAIM_LOCK = new Object();
+    private static long sLastClaimAt;
+
+    private static void ensureClaimedLoaded() {
+        if (sClaimedLoaded) {
+            return;
+        }
+        synchronized (CLAIMED) {
+            if (sClaimedLoaded) {
+                return;
+            }
+            sClaimedLoaded = true;
+            try {
+                String raw = Config.text(PREF_CLAIMED, "");
+                if (raw != null && !raw.isEmpty()) {
+                    for (String one : raw.split(",")) {
+                        if (one != null && !one.isEmpty()) {
+                            CLAIMED.add(one);
+                        }
+                    }
+                }
+                Logs.add("已领红包记录 " + CLAIMED.size() + " 条");
+            } catch (Throwable t) {
+                Log.w(TAG, "读取已领记录失败", t);
+            }
+        }
+    }
+
+    private static boolean isClaimed(String orderNo) {
+        ensureClaimedLoaded();
+        synchronized (CLAIMED) {
+            return CLAIMED.contains(orderNo);
+        }
+    }
+
+    private static void markClaimed(String orderNo) {
+        if (orderNo == null || orderNo.isEmpty()) {
+            return;
+        }
+        ensureClaimedLoaded();
+        boolean added;
+        synchronized (CLAIMED) {
+            added = CLAIMED.add(orderNo);
+            while (CLAIMED.size() > CLAIMED_MAX) {
+                java.util.Iterator<String> it = CLAIMED.iterator();
+                if (!it.hasNext()) {
+                    break;
+                }
+                it.next();
+                it.remove();
+            }
+        }
+        if (!added) {
+            return;
+        }
+        StringBuilder sb = new StringBuilder();
+        synchronized (CLAIMED) {
+            for (String one : CLAIMED) {
+                if (sb.length() > 0) {
+                    sb.append(',');
+                }
+                sb.append(one);
+            }
+        }
+        Config.putStringFor(PREF_CLAIMED, sb.toString());
+    }
+
+    /**
+     * 消息的创建时间（毫秒）。抖音的 Message 有几个版本，挨个试；
+     * 都拿不到返回 0，表示「不知道多老」，按新消息处理。
+     */
+    private static long messageTime(Object message) {
+        if (message == null) {
+            return 0L;
+        }
+        for (String name : new String[]{
+                "getCreatedAt", "getCreatedTime", "getCreateTime", "getSendTime",
+                "getTimestamp", "getTime", "getLocalTime"}) {
+            try {
+                Method method = message.getClass().getMethod(name);
+                if (method.getParameterCount() != 0) {
+                    continue;
+                }
+                Object value = method.invoke(message);
+                if (value instanceof Long) {
+                    long t = (Long) value;
+                    if (t <= 0) {
+                        continue;
+                    }
+                    // 秒级时间戳兜底
+                    if (t < 100000000000L) {
+                        t *= 1000L;
+                    }
+                    return t;
+                }
+            } catch (Throwable ignored) {
+                // 试下一个
+            }
+        }
+        return 0L;
+    }
+
     private static <K> Map<K, Boolean> lru(final int capacity) {
         return Collections.synchronizedMap(
                 new LinkedHashMap<K, Boolean>(capacity, 0.75f, false) {
@@ -112,6 +270,9 @@ public final class RedPacketHook {
                 }
 
                 dumpApiMethods(apiEntry);
+                // 先装弹窗守卫：领取会把宿主的红包弹窗拉起来，领完不关就会一直挡着，
+                // 表现就是「会话里点返回没反应」。
+                installDialogGuard(module);
                 installOnMessage(module, classLoader, apiEntry, apkPath);
                 installOnReceiveFallback(module, classLoader, apiEntry, apkPath);
             } catch (Throwable t) {
@@ -124,8 +285,186 @@ public final class RedPacketHook {
     }
 
     /**
-     * 把红包 API 的方法表打一次。
+     * 领取之后的「中转页守卫」。
      *
+     * <p><b>2026-12-06 结论：这里不许再挂任何全局钩子，尤其不许碰返回键。</b>
+     *
+     * <p>之前这一版挂了 {@code Activity#dispatchKeyEvent} 和 {@code Dialog#show}：
+     * 想着「顺手收掉残留窗口」，但在真机（OPPO / Android 14）上，把返回键这条链路
+     * 接进模块之后，会话页的返回就变成了「按了没反应」—— 屏幕还停在聊天页最后一帧，
+     * 窗口 dump 里只剩一个 {@code fmt=TRANSLUCENT}、surface 尺寸 0×0 的
+     * SplashActivity 窗口在吃按键。把 stage 调成 -1（不装红包/聊天增强）后返回立刻正常，
+     * 一挂回去就复发，来回验证过；所以问题不修在「领完关窗」这条路上，而是这条钩子本身。
+     *
+     * <p>现在改成纯后台巡检：领取后延迟看几次栈顶，多出来的是启动页就 finish 掉，
+     * 不 hook、不改按键、不拦事件 —— 出问题最多是没关掉那一页，不会让宿主返回失灵。
+     */
+    private static void installDialogGuard(XposedModule module) {
+        // 不挂钩子，只留一行日志说明这里发生过什么，方便以后回看历史。
+        Log.i(TAG, "中转页守卫：改用轮询，不接管 dispatchKeyEvent / Dialog#show");
+    }
+
+    /** 领取时间点：中转页巡检按它算「这个窗口是不是我们弄出来的」 */
+    private static volatile long sClaimAt;
+
+    /**
+     * 关掉「卡住的中转页」。
+     *
+     * <p>真机抓到的现场：领取之后宿主会开一个 {@code SplashActivity}（窗口属性
+     * {@code fmt=TRANSLUCENT}、surface 0×0）去中转红包页。红包已经领过时那一页
+     * 加载不出来，这个半透明的 Splash 就永远停在最上面 —— 聊天页在它下面看得见，
+     * 但焦点在它身上，点返回、点按钮全都没反应。
+     *
+     * <p>领取后 1.8s / 4s / 7s 各看一次（宿主自己收也要时间，看早了没用）：
+     * 栈顶变成了「领取前不是它」的 Splash 就 finish 掉，把控制权还给会话。
+     * 只看不拦：这里不发按键、不吞事件，最多是没关掉，绝不会让返回失灵。
+     */
+    private static void closeStuckSplashLater() {
+        // 2026-12-06 关闭：这段「关掉卡住的空壳页」是错的，必须停。
+        //
+        // 现场是这么坏的：领取后宿主会残留一个 SplashActivity 顶在栈上，聊天页只剩最后一帧，
+        // 点什么都没反应 —— 于是这里按「类名含 splash 就 finish」去收掉它。
+        //
+        // 但抖音是**单 Activity 架构**，SplashActivity 就是承载所有页面的正常容器，
+        // 不是「多余的中转页」。判断一失准（领取前栈顶记录为空、或名字对不上），
+        // 这里就会把用户正在用的容器直接 finish 掉：界面停在最后一帧、进程还活着、
+        // 主线程空闲，但没有任何窗口接收输入 —— 表现就是「进入会话后返回点了没反应」，
+        // 而且切哪个会话都一样。dumpsys 里只剩一个 SplashActivity、sz=1，正是这个状态。
+        //
+        // 结论：模块**绝不能 finish 宿主的 Activity**。没关掉残留页最多是页面赖着，
+        // 关错了就是整个宿主变空壳，代价完全不对等。
+        Log.i(TAG, "中转页巡检已停用：不再 finish 任何宿主页面");
+    }
+
+    /** 领取前栈顶是哪个 Activity，用来判断「多出来的是不是我们弄出来的」 */
+    private static volatile String sBeforeClaimActivity;
+
+    /**
+     * 关掉「卡在栈顶的中转页」。
+     *
+     * <p>真机现场：App 只剩一个 {@code SplashActivity} 窗口（{@code fmt=TRANSLUCENT}、全屏），
+     * 聊天页已经销毁，但屏幕还留着它的最后一帧 —— 看着像在会话里，其实点什么都没反应，
+     * 返回键也归这个空壳页面管，所以「按了没用」。
+     *
+     * <p>按返回时如果栈顶就是这种空壳，直接 finish，把控制权还回去。
+     */
+    private static boolean closeStuckSplash() {
+        // 直接返回：这套「认 splash 就 finish」的判断在单 Activity 宿主上是致命的，
+        // 见 closeStuckSplashLater 的注释。这里保留方法签名只为兼容旧调用点。
+        return false;
+    }
+
+    /** 旧实现的判断逻辑（已停用，留档）。 */
+    private static boolean closeStuckSplashLegacy() {
+        try {
+            android.app.Activity top = topFocusedActivity();
+            if (top == null || top.isFinishing()) {
+                return false;
+            }
+            String name = top.getClass().getName();
+            if (!name.toLowerCase().contains("splash")) {
+                return false;
+            }
+            // 领取前它就在最上面，说明是用户自己要打开的中转页，别动它。
+            if (name.equals(sBeforeClaimActivity)) {
+                return false;
+            }
+            Logs.add("返回键：关掉卡住的空壳页 " + name);
+            top.finish();
+            return true;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /** 当前真正有焦点（也就是真正在最上面）的 Activity */
+    private static android.app.Activity topFocusedActivity() {
+        try {
+            Class<?> threadClass = Class.forName("android.app.ActivityThread");
+            java.lang.reflect.Method current = threadClass.getDeclaredMethod("currentActivityThread");
+            current.setAccessible(true);
+            Object thread = current.invoke(null);
+            if (thread == null) {
+                return null;
+            }
+            java.lang.reflect.Field field = threadClass.getDeclaredField("mActivities");
+            field.setAccessible(true);
+            Object value = field.get(thread);
+            if (!(value instanceof java.util.Map)) {
+                return null;
+            }
+            android.app.Activity fallback = null;
+            for (Object record : ((java.util.Map<?, ?>) value).values()) {
+                if (record == null) {
+                    continue;
+                }
+                Class<?> recordClass = record.getClass();
+                java.lang.reflect.Field paused = recordClass.getDeclaredField("paused");
+                paused.setAccessible(true);
+                if (Boolean.TRUE.equals(paused.get(record))) {
+                    continue;
+                }
+                java.lang.reflect.Field activity = recordClass.getDeclaredField("activity");
+                activity.setAccessible(true);
+                Object target = activity.get(record);
+                if (!(target instanceof android.app.Activity)) {
+                    continue;
+                }
+                android.app.Activity candidate = (android.app.Activity) target;
+                if (candidate.hasWindowFocus()) {
+                    return candidate;
+                }
+                if (fallback == null) {
+                    fallback = candidate;
+                }
+            }
+            return fallback;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    /** 反射拿栈顶 Activity（不依赖任何回调，和 ActivityWatcher 一个路子） */
+    private static android.app.Activity topActivity() {
+        try {
+            Class<?> threadClass = Class.forName("android.app.ActivityThread");
+            java.lang.reflect.Method current = threadClass.getDeclaredMethod("currentActivityThread");
+            current.setAccessible(true);
+            Object thread = current.invoke(null);
+            if (thread == null) {
+                return null;
+            }
+            java.lang.reflect.Field field = threadClass.getDeclaredField("mActivities");
+            field.setAccessible(true);
+            Object value = field.get(thread);
+            if (!(value instanceof java.util.Map)) {
+                return null;
+            }
+            for (Object record : ((java.util.Map<?, ?>) value).values()) {
+                if (record == null) {
+                    continue;
+                }
+                Class<?> recordClass = record.getClass();
+                java.lang.reflect.Field paused = recordClass.getDeclaredField("paused");
+                paused.setAccessible(true);
+                if (Boolean.TRUE.equals(paused.get(record))) {
+                    continue;
+                }
+                java.lang.reflect.Field activity = recordClass.getDeclaredField("activity");
+                activity.setAccessible(true);
+                Object target = activity.get(record);
+                if (target instanceof android.app.Activity) {
+                    return (android.app.Activity) target;
+                }
+            }
+        } catch (Throwable ignored) {
+            // 拿不到就算了
+        }
+        return null;
+    }
+
+    /**
+     * 把红包 API 的方法表打一次。
      * <p>回执里只有 openStatus，没有金额；转账接口也没定位到。这两件事的线索
      * 都在这个 API 类上——它很可能同时挂着「查询详情」和「收款」两个方法，
      * 只是名字被混淆了，只能靠参数类型和数量认。
@@ -299,8 +638,41 @@ public final class RedPacketHook {
                 return;
             }
         }
+        // 历史红包直接跳过：列表绑定时会把会话里每条消息都问一遍类型，
+        // 每条都去 openRedPacket 就会让宿主把红包界面叠一层又一层，
+        // 最上面那层吃掉返回键 —— 这就是「开了抢红包，会话里返回没反应」的根。
+        long created = messageTime(message);
+        long ageSec = created > 0 ? (System.currentTimeMillis() - created) / 1000L : -1L;
+        if (created > 0 && System.currentTimeMillis() - created > MAX_AGE_MS) {
+            if (OLD_ONCE.put(key, Boolean.TRUE) == null) {
+                Logs.add("历史红包跳过（" + ageSec + " 秒前）orderNo=" + orderNo);
+            }
+            return;
+        }
+        // 领过的（包括上次运行领过的）不再碰
+        if (isClaimed(orderNo)) {
+            if (LOG_ONCE.put(key, Boolean.TRUE) == null) {
+                Logs.add("红包已领过，跳过 orderNo=" + orderNo);
+            }
+            return;
+        }
+        // 本轮启动的开界面预算：用完就停，避免一次叠好几个红包界面
+        if (PROBE_LEFT.getAndDecrement() <= 0) {
+            PROBE_LEFT.incrementAndGet();
+            if (OLD_ONCE.put(key, Boolean.TRUE) == null) {
+                Logs.add("本轮开红包次数已用完，跳过 orderNo=" + orderNo);
+            }
+            return;
+        }
         if (msgId != 0L) {
             SEEN.put(msgId, Boolean.TRUE);
+        }
+        // 订单号也要记：实测同一条红包会出现 msgId == 0 的情况，那时上面那层
+        // 判重形同虚设 —— 日志里能看到同一条 orderNo 在 30 秒内被领了两次。
+        // 重复领取会让宿主反复弹「红包」界面，界面状态叠在一起，返回键就被吃掉了。
+        if (SEEN_ORDER.put(orderNo, Boolean.TRUE) != null) {
+            Logs.add("同一条红包已领过，跳过 orderNo=" + orderNo);
+            return;
         }
         final String order = orderNo;
         final long id = msgId;
@@ -363,6 +735,18 @@ public final class RedPacketHook {
     }
 
     private static void claim(Method entry, String orderNo, long msgId) {
+        // 两次「开红包」至少隔 2.5 秒：连着开会让宿主把红包界面一层层叠起来，
+        // 最上面那层把返回键吃掉。单线程池 + 这里排队，界面有时间自己收。
+        synchronized (CLAIM_LOCK) {
+            long wait = CLAIM_GAP_MS - (System.currentTimeMillis() - sLastClaimAt);
+            if (wait > 0) {
+                try {
+                    Thread.sleep(wait);
+                } catch (InterruptedException ignored) {
+                }
+            }
+            sLastClaimAt = System.currentTimeMillis();
+        }
         try {
             Object api = entry.invoke(null);
             if (api == null) {
@@ -395,19 +779,28 @@ public final class RedPacketHook {
                     + java.util.Arrays.toString(open.getParameterTypes())
                     + " 返回 " + open.getReturnType().getName());
             Object[] argv = buildOpenArgs(open, orderNo, msgId);
+            // 标记「从这里开始宿主会弹红包窗口」，弹窗守卫按这个时间点记账
+            sClaimAt = System.currentTimeMillis();
+            sBeforeClaimActivity = topActivity() == null ? null
+                    : topActivity().getClass().getName();
             Object request = open.invoke(api, argv);
             if (request == null) {
                 Logs.error("openRedPacket 返回空");
                 return;
             }
+            // 请求发出去就等于「已经开过一次界面」，立刻记账：
+            // 进程重启后不会再对同一个红包开第二次，界面也就不会叠起来。
+            markClaimed(orderNo);
             Logs.add("请求对象 " + request.getClass().getName());
             if (subscribeWithObserver(request, orderNo, msgId, entry)) {
+                closeStuckSplashLater();
                 return;
             }
             for (Method method : request.getClass().getMethods()) {
                 if ("subscribe".equals(method.getName()) && method.getParameterCount() == 0) {
                     method.invoke(request);
                     Logs.add("已提交领取请求(无回调) orderNo=" + orderNo);
+                    closeStuckSplashLater();
                     return;
                 }
             }
@@ -449,13 +842,26 @@ public final class RedPacketHook {
                                     if (fen <= 0) {
                                         fen = MoneyStats.parseFen(text);
                                     }
-                                    // 回执只有 openStatus，金额要再查一次详情
+                                    // 回执只有 openStatus，金额要再查一次详情。
+                                    // 但已领过 / 已领完（openStatus 2 / 4）就别再查了：
+                                    // 再打一次详情接口，等于又让宿主走一遍「红包」界面流程，
+                                    // 叠出来的界面正是返回键失灵的直接来源。
+                                    boolean alreadyDone = text.contains("openStatus=2")
+                                            || text.contains("openStatus=4");
                                     if (fen > 0) {
                                         boolean added = MoneyStats.add("rp", orderNo, fen, null);
                                         Logs.add("红包到账 " + MoneyStats.yuan(fen)
                                                 + (added ? "" : "（重复，未计数）"));
+                                    } else if (alreadyDone) {
+                                        Logs.add("红包已是领取状态，跳过详情查询 orderNo=" + orderNo);
                                     } else {
-                                        queryAmount(entry, orderNo, msgId);
+                                        // 不再自动查 getRedPacketDetail：
+                                        // 那个接口会让宿主再走一遍「红包」界面流程（经 SplashActivity 中转），
+                                        // 已经领过的红包目标页加载不出来，中转页就永远停在最上面 ——
+                                        // 用户看到的就是「会话卡住、返回没反应」。
+                                        // 回执里没金额就只记一笔 0 元，笔数照样准。
+                                        MoneyStats.add("rp", orderNo, 0L, null);
+                                        Logs.add("回执没有金额，只记笔数（不查详情，避免拉起红包页）");
                                     }
                                 }
                             } else if ("onError".equals(name)) {

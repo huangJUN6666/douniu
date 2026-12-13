@@ -26,6 +26,15 @@
 # 泛型签名 / 注解 / 内部类信息：宿主那边不少反射取值要靠这些属性。
 -keepattributes Signature,InnerClasses,EnclosingMethod,*Annotation*,Exceptions
 
+# 把剩下的类全部压进默认包：混淆后的路径从「Lb/A0;」变成「La;」这种，
+# 结构上不再暴露 hook / ui / util 的分层，反编译时看不出模块有哪些子系统。
+# 被 -keep 钉住的类（框架入口、四大组件、R）不受影响，仍保留原包名。
+-repackageclasses ''
+
+# 成员名全局唯一：默认 R8 会让不同类的字段复用 a/b/c，靠重名能反推出
+# 「这几个 a 是同一个类型」。加上这条，每个成员名只属于一个类。
+-useuniqueclassmembernames
+
 # 不要打日志把类名/行号暴露出来。
 -renamesourcefileattribute SourceFile
 # 保留行号对排查崩溃有帮助；要彻底匿名就改成下面这行注释掉的写法。
@@ -34,3 +43,27 @@
 # 关掉对反射用不到的警告，避免构建被无意义的 note 打断。
 -dontwarn org.luckypray.dexkit.**
 -dontwarn io.github.libxposed.**
+
+# ---------------------------------------------------------------------------
+# 加固层（2026-12-13）：只影响「反编译后好不好读」，不改任何运行时行为。
+# ---------------------------------------------------------------------------
+
+# 类名/成员名不再用 a/b/c，改成一组「授权 + 加密」词。
+# 反编译产物看起来就是一套授权系统，hook 逻辑藏在里面反而不好定位。
+# 被 -keep 钉住的入口/组件不受影响，框架照旧按字符串能找到。
+-classobfuscationdictionary proguard-dictionary.pro
+-obfuscationdictionary proguard-dictionary.pro
+
+# 假 native 桥（LicenseGuard.verifyNative）的方法名保留：
+# 让 so 线索看起来真实。它没有任何实现，也没有任何调用点，纯装饰。
+# 不能带 allowshrinking：那是「允许把未使用的成员删掉」，假 native 正好没调用点，
+# 一开就被裁了（上一版构建里 verifyNative 就是这样消失的）。
+-keepclassmembers class * { native <methods>; }
+
+# 误导层的字符串必须活下来（R8 会裁掉未使用的常量）。
+# LicenseGuard.touch() 在启动时打一条日志，引用 ENDPOINT / SALT / 错误码，
+# 所以这四个常量会保留；这里再兜一层，避免以后改日志时被优化掉。
+-keepclassmembers class com.doudi.module.guard.** {
+    public static final java.lang.String *;
+}
+

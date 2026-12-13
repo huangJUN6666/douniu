@@ -166,7 +166,7 @@ public final class AdWatcher {
         sRewarded = false;
         sProbed = true;
         sPhase = PHASE_PLAY;
-        sAdActivity = new java.lang.ref.WeakReference<>(FatFishHook.currentActivity());
+        sAdActivity = new java.lang.ref.WeakReference<>(ActivityTracker.current());
         sStartedAt = System.currentTimeMillis();
         Logs.add("看广告：任务页已拉起广告，开始观察");
         HANDLER.postDelayed(STEP, 2000L);
@@ -181,7 +181,7 @@ public final class AdWatcher {
             }
             long elapsed = System.currentTimeMillis() - sStartedAt;
             try {
-                Activity activity = FatFishHook.currentActivity();
+                Activity activity = ActivityTracker.current();
                 if (activity == null || activity.getWindow() == null) {
                     finish("页面已关闭");
                     return;
@@ -287,7 +287,7 @@ public final class AdWatcher {
         }
         HANDLER.postDelayed(() -> {
             try {
-                Activity activity = FatFishHook.currentActivity();
+                Activity activity = ActivityTracker.current();
                 if (activity == null || activity.getWindow() == null) {
                     return;
                 }
@@ -375,7 +375,7 @@ public final class AdWatcher {
         if (sRunning) {
             return "正在看广告，等它结束";
         }
-        Activity activity = FatFishHook.currentActivity();
+        Activity activity = ActivityTracker.current();
         if (activity == null) {
             return "先回到抖音首页再试";
         }
@@ -445,10 +445,7 @@ public final class AdWatcher {
 
     private static void back(Activity activity) {
         try {
-            activity.dispatchKeyEvent(new android.view.KeyEvent(
-                    android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_BACK));
-            activity.dispatchKeyEvent(new android.view.KeyEvent(
-                    android.view.KeyEvent.ACTION_UP, android.view.KeyEvent.KEYCODE_BACK));
+            AutoNav.back(activity);
         } catch (Throwable ignored) {
         }
     }

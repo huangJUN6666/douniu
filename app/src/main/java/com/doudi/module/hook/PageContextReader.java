@@ -66,22 +66,51 @@ public final class PageContextReader {
     private static List<Line> recentFromBubbles(View decor, int max) {
         List<Line> out = new ArrayList<>();
         try {
-            ViewGroup list = findList(decor, 0);
-            if (list == null) {
+            // 把所有回收列表都读一遍，而不是挑一个「最好的」。
+            //
+            // 会话页里，消息列表那个 RecyclerView 还挂在 View 树上（被聊天页盖住，
+            // 但 isShown 仍是 true），旧的「打分选一个」经常选中它 ——
+            // 于是喂给模型的上下文全是「阿轩的搞机群,🧿你说喜欢蓝色: [图片]刚刚有群友在线」
+            // 这种会话行，AI 当然判「没内容可接」。
+            // 现在全读、再按「是不是会话行」过滤，聊天页的气泡一定在里面。
+            List<ViewGroup> lists = new ArrayList<>();
+            collectRecycler(decor, lists, 0);
+            if (lists.isEmpty()) {
                 return out;
             }
             int[] loc = new int[2];
-            for (int i = 0; i < list.getChildCount(); i++) {
-                View row = list.getChildAt(i);
-                if (row == null || !row.isShown() || row.getHeight() <= 0) {
+            java.util.Set<String> seen = new java.util.HashSet<>();
+            for (ViewGroup list : lists) {
+                if (list == null || !list.isShown() || list.getHeight() <= 0) {
                     continue;
                 }
-                String text = rowText(row);
-                if (text == null) {
+                // 只认「竖着排」的列表。
+                //
+                // 消息页顶部那排故事头像也是 RecyclerView，而且它的子 View 也是
+                // 「一行一段文字」—— 不挡住的话会被当成最后几条聊天，
+                // 真机日志里就是「读到 5 条，最后一句 🎨好运连连🏅（7号回）」，
+                // 上下文整段变成「限时日常 · 大梦想家 · 福儿～」，AI 当然判没内容可接。
+                if (!isVerticalList(list)) {
                     continue;
                 }
-                row.getLocationOnScreen(loc);
-                out.add(new Line(text, loc[1]));
+                for (int i = 0; i < list.getChildCount(); i++) {
+                    View row = list.getChildAt(i);
+                    if (row == null || !row.isShown() || row.getHeight() <= 0) {
+                        continue;
+                    }
+                    String text = rowText(row);
+                    if (text == null) {
+                        continue;
+                    }
+                    if (isSessionRow(text)) {
+                        continue;       // 消息列表的会话行，不是群里的消息
+                    }
+                    if (!seen.add(text)) {
+                        continue;       // 两个列表读到同一行时只留一份
+                    }
+                    row.getLocationOnScreen(loc);
+                    out.add(new Line(text, loc[1]));
+                }
             }
             Collections.sort(out, new Comparator<Line>() {
                 @Override
@@ -95,6 +124,45 @@ public final class PageContextReader {
         } catch (Throwable ignored) {
         }
         return out;
+    }
+
+    /**
+     * 这个列表是不是「竖着排」的（每一行的 y 严格递增）。
+     *
+     * <p>横向的头像条、表情面板这类，子 View 的 y 会相同或来回跳，一律不算。
+     */
+    private static boolean isVerticalList(ViewGroup list) {
+        try {
+            int[] at = new int[2];
+            int lastY = Integer.MIN_VALUE;
+            int rows = 0;
+            for (int i = 0; i < list.getChildCount(); i++) {
+                View c = list.getChildAt(i);
+                if (c == null || !c.isShown() || c.getHeight() <= 0) {
+                    continue;
+                }
+                c.getLocationOnScreen(at);
+                if (rows > 0 && at[1] <= lastY) {
+                    return false;       // y 没往下走：横排或乱序
+                }
+                lastY = at[1];
+                rows++;
+            }
+            return rows >= 2;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /**
+     * 这一行是不是「消息列表的会话行」。
+     *
+     * <p>会话行长这样：{@code 阿轩的搞机群,未读15条消息,🧿你说喜欢蓝色: ok 刚刚有群友在线}。
+     * 它们和聊天页气泡混在同一棵 View 树里，靠这几个尾巴区分。
+     */
+    private static boolean isSessionRow(String text) {
+        return text.contains("未读") || text.contains("条新消息")
+                || text.contains("群友在线") || text.contains("条新");
     }
 
     /**
@@ -327,6 +395,12 @@ public final class PageContextReader {
             for (View host : hosts) {
                 String text = describeOf(host);
                 if (text == null) {
+                    continue;
+                }
+                // 这一路读的是虚拟节点，会把消息列表的会话行一起收进来。
+                // 不做过滤的话，聊天页气泡还没渲染时就会拿会话行去喂模型 ——
+                // 真机日志里「读到 1 条，最后一句 股市金融巨鳄的粉丝群16,股市金…」就是这么来的。
+                if (isSessionRow(text)) {
                     continue;
                 }
                 host.getLocationOnScreen(loc);

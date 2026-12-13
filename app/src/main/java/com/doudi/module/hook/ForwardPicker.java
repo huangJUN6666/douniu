@@ -42,7 +42,7 @@ import java.util.List;
  *
  * 这样即使抖音改版，功能会降级但不会崩，也不会假装能用。
  */
-final class ForwardPicker {
+public final class ForwardPicker {
 
     private static final String TAG = "DouDi/Picker";
 
@@ -50,9 +50,9 @@ final class ForwardPicker {
     }
 
     /** 一条候选会话。 */
-    static final class Conv {
-        final String id;
-        final String name;
+    public static final class Conv {
+        public final String id;
+        public final String name;
 
         Conv(String id, String name) {
             this.id = id;
@@ -244,6 +244,25 @@ final class ForwardPicker {
     }
 
     /**
+     * 直接从抖音的会话服务枚举所有会话（id + 名字），**不读界面、不读缓存**。
+     *
+     * <p>这是「按群开关」要的精准数据源：id 是宿主自己的 conversationId，
+     * 一个会话一条，不存在 OCR 认错名字、两个群对到同一个 id 的问题。
+     * 读不到就返回空，调用方退回界面扫描。
+     */
+    public static List<Conv> loadFromService(ClassLoader cl) {
+        List<Conv> out = new ArrayList<>();
+        if (cl == null) {
+            return out;
+        }
+        try {
+            tryConversationService(cl, out);
+        } catch (Throwable ignored) {
+        }
+        return out;
+    }
+
+    /**
      * 试从 IImConversationService 取会话。
      *
      * 只碰「无参 + 返回集合」的方法：这类方法通常是纯读取，
@@ -347,8 +366,8 @@ final class ForwardPicker {
             if (name == null) {
                 name = readString(item, "getNickName");
             }
-            if (id != null && name != null) {
-                out.add(new Conv(id, name));
+            if (id != null && !id.isEmpty()) {
+                out.add(new Conv(id, name == null ? "" : name));
             }
         }
     }

@@ -459,20 +459,32 @@ public final class RedPacketWatcher {
     /**
      * 心跳：每 30 秒看一眼计数有没有涨。
      *
-     * <p>只在有变化时写面板日志（没变化不刷屏），但每 10 分钟必写一条，
+     * <p>只在有变化时写面板日志（没变化不刷屏），但每 2 分钟必写一条，
      * 这样「监控还活着」和「监控早就死了」在日志里能一眼分开。
+     *
+     * <p><b>必须是独立线程。</b>以前它跑在共用的单线程 ScheduledExecutor 上，
+     * 只要任何一个任务在那条线程上卡住（磁盘 IO、等锁），后面的调度全部排队，
+     * 心跳就彻底停了 —— 日志里表现为「某一秒之后再没有任何心跳」，
+     * 而界面其实还活着，非常容易误判成进程被冻结。
      */
     private static void startHeartbeat() {
-        schedule(new Runnable() {
-            @Override
-            public void run() {
+        Thread beat = new Thread(() -> {
+            while (true) {
                 try {
-                    beat();
+                    Thread.sleep(30_000L);
+                } catch (InterruptedException e) {
+                    return;
+                }
+                // 循环体自带 try：一次失败不能终止整个心跳。
+                try {
+                    RedPacketWatcher.beat();
                 } catch (Throwable ignored) {
                 }
-                schedule(this, 30_000L);
             }
-        }, 30_000L);
+        }, "doudi-beat");
+        beat.setDaemon(true);
+        beat.start();
+        Logs.add("后台监控心跳已启动（独立线程，30s 一拍）");
     }
 
     private static void beat() {

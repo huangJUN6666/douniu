@@ -60,12 +60,28 @@ public final class GroupAutoReply {
             java.util.Arrays.asList("http", "https", "www", "com", "okay", "haha",
                     "lol", "emmm", "hhhh", "app", "wifi", "vip", "pk"));
     /** AI 生成用单线程，避免并发打同一个接口。 */
+    /**
+     * AI 生成线程池：单线程 + **有界队列**。
+     *
+     * <p>原来用 {@code newSingleThreadExecutor}，它内部是**无界** LinkedBlockingQueue：
+     * AI 接口一慢（2~5 秒），十几个群的消息就一路堆进来，每个任务还攥着
+     * 消息正文和会话 id 的引用 —— 内存只涨不降，回复延迟越来越长，
+     * 用户看到的是「越用越卡、越用越不回」。
+     * 现在队列按 6 封顶，满了丢最老的：宁可漏一句，也不让积压拖死进程。
+     */
     private static final java.util.concurrent.ExecutorService AI_POOL =
-            java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
-                Thread t = new Thread(r, "doudi-group-ai");
-                t.setDaemon(true);
-                return t;
-            });
+            new java.util.concurrent.ThreadPoolExecutor(1, 1, 0L,
+                    java.util.concurrent.TimeUnit.MILLISECONDS,
+                    new java.util.concurrent.ArrayBlockingQueue<>(6),
+                    r -> {
+                        Thread t = new Thread(r, "doudi-group-ai");
+                        t.setDaemon(true);
+                        return t;
+                    },
+                    new java.util.concurrent.ThreadPoolExecutor.DiscardOldestPolicy());
+
+    /** 保护「发送时间戳」这一组共享状态：全局节流和每会话冷却都靠它。 */
+    private static final Object SEND_LOCK = new Object();
 
     /**
      * 后台消息通道用：延迟一拍再读消息对象。
@@ -130,6 +146,33 @@ public final class GroupAutoReply {
     private static int typeProbe;
 
     /**
+     * 巡逻「主动进群看一眼」的窗口。
+     *
+     * <p>进群时抖音会把历史消息回放一遍，正常逻辑靠 {@link #quietUntil} 全挡掉。
+     * 但用户开着的群，本来就是想让它自己进去接话 —— 挡掉之后就是「进了群、一句不说」。
+     * 所以巡逻主动进入时开一个 30 秒的窗口，并且只给 1 次发言预算：
+     * 既能对最后那句接上话，又不会把一屏历史消息全回一遍。
+     */
+    private static volatile long patrolVisitUntil;
+    private static volatile int patrolBudget;
+
+    /** 巡逻主动进群时调用：开窗口 + 给 1 次发言预算。 */
+    public static void beginPatrolVisit() {
+        patrolVisitUntil = System.currentTimeMillis() + 30_000L;
+        patrolBudget = 1;
+    }
+
+    /** 收窗口（退出群时调用），避免预算泄漏到下一个会话。 */
+    public static void endPatrolVisit() {
+        patrolVisitUntil = 0L;
+        patrolBudget = 0;
+    }
+
+    private static boolean inPatrolVisit() {
+        return System.currentTimeMillis() < patrolVisitUntil;
+    }
+
+    /**
      * 「我说过的话」台账，落盘。
      *
      * <p>为什么必须落盘：模块一重启，内存里的记录全没了；而抖音进群会把
@@ -172,6 +215,22 @@ public final class GroupAutoReply {
     /** 「为什么不回」的日志节流：同一个群同一种原因 60 秒只写一次。 */
     private static final Map<String, Long> WHY_AT = new ConcurrentHashMap<>();
 
+    /** 人设加载只在第一轮记一次日志，别每句都刷。 */
+    private static boolean personaLogged;
+
+    /**
+     * 「不回」日志的全局闸门。
+     *
+     * <p>按会话的 60 秒节流不够用：全功能开着时十几个群轮流来消息，每轮都有一批
+     * 不同的「会话+原因」组合，节流一个都拦不住 —— 实测 2.4 秒写了 10 条，
+     * 而每条日志都要走一次 Log.i（跨进程写 logd）+ 分文件落盘。
+     *
+     * <p>这里再压一道：不论多少个群，每秒最多 2 条。日志是用来排障的，
+     * 不需要把每一次「不回」都记下来 —— 满屏日志本身就会把主线程拖慢。
+     */
+    private static volatile long sWhySecAt;
+    private static volatile int sWhyInSec;
+
     private static volatile Method getConversationId;
     private static volatile Method getSender;
     /** 发送者昵称的取值方法：只反射查一次，之后每条消息直接用。 */
@@ -179,6 +238,96 @@ public final class GroupAutoReply {
     private static volatile boolean nicknameProbed;
 
     private GroupAutoReply() {
+    }
+
+    /**
+     * 界面驱动的一轮回复：人已经进到这个群里了，直接看页面上的字，生成一句发出去。
+     *
+     * <p>为什么必须补这条路：41.5 的 {@code Message#getMsgType} 只在气泡真正绑定时
+     * 才被调用，从消息页点进群走的是缓存渲染，钩子一次都不响 —— 真机日志里
+     * 连一条「大肥鱼群聊：不回（原因）」都没有，说明 onMessage 压根没被调用。
+     * 页面上的字就在眼前，与其等一个不来的回调，不如自己读。
+     *
+     * <p>上下文不用在这里拼：{@link #aiReply} 内部已经会用聊天页气泡喂上下文
+     * （{@code pageTalkText}），这里只要把"最后一句是谁说的"交出去。
+     *
+     * @param convId   进群后从页面读到的会话 id
+     * @param convName 群名，只用于日志
+     */
+    static void onUiTurn(String convId, String convName) {
+        onUiTurn(convId, convName, 0);
+    }
+
+    private static void onUiTurn(String convId, String convName, int attempt) {
+        if (!Config.fatFishGroupReply()) {
+            return;
+        }
+        if (convId == null || convId.isEmpty()) {
+            return;
+        }
+        long nowAt = System.currentTimeMillis();
+        Long lastSend = LAST_SEND_AT.get(convId);
+        if (lastSend != null && nowAt - lastSend < 60_000L) {
+            Logs.add("大肥鱼界面：这个群 " + ((nowAt - lastSend) / 1000) + " 秒前刚回过，这轮不接");
+            return;
+        }
+        // 不再读界面。
+        //
+        // 两个硬理由：
+        //   ① 抖音 41.5 的会话页是 Flare 虚拟节点，View 树里没有气泡文字 ——
+        //      uiautomator dump 整页也只有「消息，未读消息数376」这类 tab 描述，
+        //      PageContextReader 读出来永远是消息列表的会话行或顶部头像条；
+        //   ② 它是全模块最贵的一次读：遍历整棵树 + 每个 Flare 宿主一次
+        //      createAccessibilityNodeInfo 跨进程调用。会话页几百个宿主，主线程被占住，
+        //      返回键的 down/up 被拆散 —— 用户看到的就是「进群后点返回没反应」。
+        // 正文直接从 msg 表拿，稳定又不碰主线程。
+        Activity activity = ActivityTracker.current();
+        if (activity == null) {
+            return;
+        }
+        String who = "群友";
+        String body = "";
+        java.util.List<String[]> rows = ImWcdb.recentMessages(convId, 6);
+        if (!rows.isEmpty()) {
+            String[] last = rows.get(rows.size() - 1);
+            body = last[1] == null ? "" : last[1].trim();
+        }
+        if (body.isEmpty()) {
+            Logs.add("大肥鱼界面：库里读不到这个群的消息，这轮跳过");
+            return;
+        }
+        Logs.add("大肥鱼界面：库里最后一条「" + brief(body) + "」");
+        // 被点名：最后一句里 @ 的是我在这个群里的昵称
+        String me = myNickname == null ? "" : myNickname;
+        boolean mentioned = !me.isEmpty() && body.contains("@" + me);
+        LAST_SEND_AT.put(convId, nowAt);
+        Logs.add("大肥鱼界面：准备生成，最后一句「" + brief(body) + "」"
+                + (mentioned ? "（在叫我）" : ""));
+        final String ask = body;
+        final String speaker = who;
+        AI_POOL.execute(() -> {
+            String text = aiReply(ask, convId, mentioned, speaker, speaker);
+            if (text == null || text.isEmpty()) {
+                Logs.add("大肥鱼界面：这轮没生成回复，保持安静");
+                return;
+            }
+            final String reply = humanizeReply(text);
+            if (reply == null || reply.isEmpty()) {
+                Logs.add("大肥鱼界面：清洗后为空，这轮不发");
+                return;
+            }
+            Logs.add("大肥鱼群聊：AI 生成「" + reply + "」");
+            // 真人不会秒回：0.8~2.4 秒
+            MAIN.postDelayed(() -> {
+                if (!Config.fatFishGroupReply()) {
+                    Logs.add("大肥鱼界面：总开关已关，丢弃这条");
+                    return;
+                }
+                int r = send(reply);
+                Logs.add("大肥鱼界面：发出「" + reply + "」结果=" + r
+                        + (r == SEND_OK ? "（成功）" : "（失败）"));
+            }, 800L + (long) (Math.random() * 1600));
+        });
     }
 
     /**
@@ -266,7 +415,7 @@ public final class GroupAutoReply {
         // 但 @ 是点名：用户进来就是想让它回这句，被静默期吞掉就变成「开了却不回」。
         // 历史消息里的 @ 还有下面「60 秒外丢弃」那道关，不会漏。
         boolean pointing = content != null && content.contains("@");
-        if (nowMs < quietUntil && !pointing) {
+        if (nowMs < quietUntil && !pointing && !inPatrolVisit()) {
             why("", "刚进群静默期，还剩 " + ((quietUntil - nowMs) / 1000) + " 秒");
             return;     // 刚进群，正在回放历史消息
         }
@@ -311,6 +460,33 @@ public final class GroupAutoReply {
                 why("", "消息上取不到会话 id");
                 return;
             }
+            // 顺手记群号：群消息的 ext 里通常带 conversation_short_id / short_id，
+            // 这是「群号」最省事的来源 —— 不用点进群资料页、不用扫界面，
+            // 群里来一条消息就自动补上。记过就跳过，不重复写盘。
+            learnGroupNo(message, conversation);
+
+            // ---- 极廉价早退：这条消息不在用户当前打开的那个会话 ----
+            //
+            // 2026-12-06：这是「开了会话大肥鱼，一进会话就返回不了」的直接原因。
+            // 全功能开着时后台十几个群一起刷，绝大多数消息都属于「别的群」，
+            // 可原来这道判断排在第 555 行 —— 走到那儿之前已经做完了：
+            // 解 JSON 卡片、反射读本账号昵称、读会话类型和 chat_scene、
+            // 写两趟 SharedPreferences（touchSession / rememberSession）、
+            // 学自己发的消息、算一遍 isOwnMessage、跑一遍触发词正则……
+            // 每条消息几十毫秒，十来条一起到就把主线程占满了，
+            // 返回键的 DOWN/UP 跟踪随之失效，宿主那句 onBackPressed() 不会执行。
+            //
+            // liveConvId() 有 300ms 缓存，这里几乎零成本。命中「不在当前页」就直接走人，
+            // 只保留两件必须做的事：登记会话时间（面板排序要用）、记一笔待处理（消息页巡逻要用）。
+            if (!content.contains("@")) {
+                String pageNow = liveConvId();
+                if (!pageNow.isEmpty() && !pageNow.equals(conversation)) {
+                    Config.touchSession(conversation);
+                    markPendingConversation(conversation);
+                    why(conversation, "当前页面停在别的会话");
+                    return;
+                }
+            }
 
             // 顺手把本账号昵称读出来（只读一次）：判断「这条 @ 的是不是我」要用，
             // 放在这里是为了重启后第一条消息就能确认读到没读到。
@@ -332,7 +508,9 @@ public final class GroupAutoReply {
             // chat_scene 比 conversationType 准得多：抖音的双人群（就两个人那个）
             // conversationType 是 1，跟私聊一样，但 ext 里明写着 "chat_scene":"group"。
             int convType = convTypeOf(message);
-            if (chatSceneOf(message).contains("group")) {
+            // chatSceneOf 要翻消息扩展字段，别在同一段里调两遍（下面诊断日志还要用）。
+            String scene = chatSceneOf(message);
+            if (scene.contains("group")) {
                 convType = 2;
             }
             final int thisConvType = convType;
@@ -347,7 +525,7 @@ public final class GroupAutoReply {
                     }
                 }
                 Logs.add("会话识别：id=" + conversation + " type=" + lastConvType
-                        + " scene=" + chatSceneOf(message)
+                        + " scene=" + scene
                         + " sender=" + fieldOf(message, "sender")
                         + " name=" + convName
                         + (raw.isEmpty() ? "" : " raw=" + raw));
@@ -431,10 +609,18 @@ public final class GroupAutoReply {
             if (!opted) {
                 // 把白名单原样打出来：群 id 和面板里存的那串是不是同一个，
                 // 一眼就能看出来（经常差一个「:群号」后缀，或者只存了 name:群名）。
-                why(conversation, "这个群不在白名单里 本会话=" + conversation
-                        + " 反查名字=" + (convName == null || convName.isEmpty()
-                            ? Config.sessionNameOf(conversation) : convName)
-                        + " 白名单=" + allow);
+                // 注意：这里原来是每次「不回」都把整串白名单拼进日志（几十个 id / 群名，
+                // 一串几千字符），而这条路径在消息绑定的热路径上，主线程会被这些字符串
+                // 拼接拖住 —— 表现就是群里一刷屏，抖音跟着卡。默认只记一句短的，
+                // 需要排查时（debugLog 打开）再把白名单原文打出来。
+                if (Config.debugLog()) {
+                    why(conversation, "这个群不在白名单里 本会话=" + conversation
+                            + " 反查名字=" + (convName == null || convName.isEmpty()
+                                ? Config.sessionNameOf(conversation) : convName)
+                            + " 白名单=" + allow);
+                } else {
+                    why(conversation, "不在白名单（本会话=" + shortId(conversation) + "）");
+                }
                 return;
             }
             // 内存里最近发过的话再兜一层（台账是落盘的，这层只管当前进程）
@@ -566,9 +752,12 @@ public final class GroupAutoReply {
                 why(conversation, "全局节流（" + ((nowAt - lastGlobalSendAt) / 1000) + " 秒前刚发过）");
                 return;
             }
-            final long prevGlobal = lastGlobalSendAt;
+            final long prevGlobal;
             final Long prevLast = last;
-            lastGlobalSendAt = nowAt;
+            synchronized (SEND_LOCK) {
+                prevGlobal = lastGlobalSendAt;
+                lastGlobalSendAt = nowAt;
+            }
             final String context = content;
             Logs.add("大肥鱼群聊：第 " + now + " 条，准备回复 会话=" + shortId(conversation)
                     + " 说话人=" + speaker);
@@ -584,7 +773,14 @@ public final class GroupAutoReply {
                     } else {
                         LAST_SEND_AT.put(conversation, prevLast);
                     }
-                    lastGlobalSendAt = prevGlobal;
+                    // 只有「当前值还是我们刚才写进去的那次」才回滚。
+                    // 无条件写回 prevGlobal 会把别的会话刚更新的时间戳盖掉，
+                    // 全局节流于是失效 —— 一批消息同时到达时连发好几条。
+                    synchronized (SEND_LOCK) {
+                        if (lastGlobalSendAt == nowAt) {
+                            lastGlobalSendAt = prevGlobal;
+                        }
+                    }
                     Logs.add("大肥鱼群聊：这条没生成回复，保持安静");
                     return;
                 }
@@ -638,18 +834,28 @@ public final class GroupAutoReply {
                         Logs.add("大肥鱼群聊：这个群已关，丢弃这条回复");
                         return;
                     }
+                    // 巡逻主动进群时只有 1 次发言预算：进群会回放一屏历史消息，
+                    // 不设预算就会一句接一句把旧消息全回一遍。
+                    if (inPatrolVisit() && patrolBudget <= 0) {
+                        return;
+                    }
                     String outgoing = reply;
-                    boolean sent = send(outgoing);
-                    // sDeferred = 只是点开了假输入框，字还没填，
+                    int sendResult = send(outgoing);
+                    boolean sent = sendResult == SEND_OK;
+                    if (sent && inPatrolVisit()) {
+                        patrolBudget--;
+                        Logs.add("群巡逻：主动进群后已接一句（预算用掉）");
+                    }
+                    // SEND_DEFERRED = 只是点开了假输入框，字还没填，
                     // 这时既不能降级重发（第二次点击会打断第一次），也不能报失败。
-                    if (!sent && !sDeferred && outgoing.startsWith("@")) {
+                    if (sendResult == SEND_FAIL && outgoing.startsWith("@")) {
                         // 带 @ 的句子偶尔发不出去：抖音的输入框看到 @ 会弹选人面板，
                         // 一弹出来原来那串文字就没了。降级成不带 @ 的原句再发一次，
                         // 内容照样回，只是少了那个 @。
                         int space = outgoing.indexOf(' ');
                         if (space > 0 && space < outgoing.length() - 1) {
                             String plain = outgoing.substring(space + 1).trim();
-                            if (!plain.isEmpty() && send(plain)) {
+                            if (!plain.isEmpty() && send(plain) == SEND_OK) {
                                 sent = true;
                                 outgoing = plain;
                                 Logs.add("大肥鱼群聊：带 @ 发不出去，已改为不带 @ 重发");
@@ -658,7 +864,7 @@ public final class GroupAutoReply {
                     }
                     if (sent) {
                         afterSent(convKey, outgoing);
-                    } else if (sDeferred) {
+                    } else if (sendResult == SEND_DEFERRED) {
                         Logs.add("大肥鱼群聊：先展开了输入框，稍后自动发出「" + outgoing + "」");
                     } else {
                         Logs.add("大肥鱼群聊：发送失败（不在聊天页或没找到输入框）");
@@ -693,35 +899,58 @@ public final class GroupAutoReply {
             return;
         }
         try {
-            if (imProbe < 30) {
-                imProbe++;
+            // 探针改成「持续、限流」：旧版只打前 30 条，日志一滚动就再也看不出
+            // 这条后台通道到底还活着没有 —— 排查时全靠猜。
+            long now = System.currentTimeMillis();
+            if (now - imProbeAt > 300_000L && imProbePer5Min < 3) {
+                imProbeAt = now;
+                imProbePer5Min++;
                 Logs.add("大肥鱼后台通道：收到内容 " + brief(content));
             }
-            IM_POOL.schedule(() -> {
-                try {
-                    String conv = conversationOf(message);
-                    if (conv == null || conv.isEmpty()) {
-                        return;     // 还没装配完，交给界面那条路兜底
-                    }
-                    int type = msgTypeOf(message);
-                    if (type == 74) {
-                        return;
-                    }
-                    long msgId = 0L;
-                    Method m = noArg(message.getClass(), "getMsgId");
-                    if (m != null) {
-                        Object v = m.invoke(message);
-                        if (v instanceof Number) {
-                            msgId = ((Number) v).longValue();
-                        }
-                    }
-                    onMessage(message, content, type, msgId);
-                } catch (Throwable t) {
-                    Logs.error("大肥鱼后台通道异常 " + t.getClass().getSimpleName());
-                }
-            }, 400L, java.util.concurrent.TimeUnit.MILLISECONDS);
+            IM_POOL.schedule(() -> dispatchIm(message, content, 0),
+                    350L, java.util.concurrent.TimeUnit.MILLISECONDS);
         } catch (Throwable t) {
             Logs.error("大肥鱼后台通道排队失败 " + t.getClass().getSimpleName());
+        }
+    }
+
+    private static long imProbeAt;
+    private static int imProbePer5Min;
+    private static int imMissSwap = 5;
+
+    /**
+     * 后台通道的取用：消息对象在 setContent 那一刻常常还没把 conversationId 装配上，
+     * 旧版遇到空 id 直接 return —— 结果「消息明明到了，却一个字都不回」，
+     * 日志里连痕迹都没有。现在最多补 3 次（每次 +500ms），装配上了就继续走。
+     */
+    private static void dispatchIm(final Object message, final String content, final int attempt) {
+        try {
+            String conv = conversationOf(message);
+            if (conv == null || conv.isEmpty()) {
+                if (attempt < 3) {
+                    IM_POOL.schedule(() -> dispatchIm(message, content, attempt + 1),
+                            500L, java.util.concurrent.TimeUnit.MILLISECONDS);
+                } else if (imMissSwap > 0) {
+                    imMissSwap--;
+                    Logs.add("大肥鱼后台通道：消息始终装配不上会话 id，放弃 " + brief(content));
+                }
+                return;
+            }
+            int type = msgTypeOf(message);
+            if (type == 74) {
+                return;
+            }
+            long msgId = 0L;
+            Method m = noArg(message.getClass(), "getMsgId");
+            if (m != null) {
+                Object v = m.invoke(message);
+                if (v instanceof Number) {
+                    msgId = ((Number) v).longValue();
+                }
+            }
+            onMessage(message, content, type, msgId);
+        } catch (Throwable t) {
+            Logs.error("大肥鱼后台通道异常 " + t.getClass().getSimpleName());
         }
     }
 
@@ -755,18 +984,40 @@ public final class GroupAutoReply {
      * <p>现在只返回真实读到的 id，读不到就返回空串，
      * 由调用方改用「页面标题」「屏幕上能不能看到那句话」这两条证据去判。
      */
+    /**
+     * 页面会话 id 的短缓存。
+     *
+     * <p>为什么必须有：{@link #liveConvId()} 要反射翻 SessionInfo、再挨个扫 fragment 参数，
+     * 而它被**每一条群消息**的评估调用一次。全功能开着时有十几个群同时有消息进来，
+     * 2 秒内能评估十几次 —— 每次都做一遍反射，主线程直接被占满。
+     * 主线程一占满，返回键的 down/up 跟踪就断了，宿主那句 onBackPressed() 不会执行，
+     * 用户看到的就是「会话里返回点了没反应」。
+     *
+     * <p>300ms 足够短：切群之后最迟 300ms 就能读到新群，不会把消息发错会话；
+     * 又足够长：同一批集中到达的消息只会算一次。
+     */
+    private static volatile String sLiveIdCache;
+    private static volatile long sLiveIdCacheAt;
+
     private static String liveConvId() {
+        long now = System.currentTimeMillis();
+        if (now - sLiveIdCacheAt < 300L) {
+            return sLiveIdCache == null ? "" : sLiveIdCache;
+        }
+        String result = "";
         try {
             Activity live = topActivity();
             if (live != null) {
                 String id = conversationIdFromActivity(live);
                 if (id != null && !id.isEmpty()) {
-                    return id;
+                    result = id;
                 }
             }
         } catch (Throwable ignored) {
         }
-        return "";
+        sLiveIdCache = result;
+        sLiveIdCacheAt = now;
+        return result;
     }
 
     /**
@@ -810,6 +1061,24 @@ public final class GroupAutoReply {
         // 和「进这个群时读到的标题」（记在 Config 里，可靠）。两个都要试 ——
         // 以前只用消息带的名字，那是个昵称时标题永远对不上，回复就被无限挂起。
         String title = bareName(pageTitle);
+        if (title.isEmpty()) {
+            // 缓存里没有标题时**现读一次**。
+            //
+            // 桌宠搬到消息页之后，会话页不再有任何轮询（那正是返回键卡死的原因），
+            // 所以 pageTitle 没人持续更新。这里只在「要发一句话之前」读一次，
+            // 频率是「每次回复一次」而不是「每秒一次」，对主线程没有压力，
+            // 又能保证串群判定拿到当前页面的真实标题。
+            try {
+                android.app.Activity now = ActivityTracker.current();
+                if (now != null) {
+                    title = bareName(nameOnly(titleFromUi(now)));
+                    if (!title.isEmpty()) {
+                        pageTitle = title;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
         if (!title.isEmpty()) {
             String fromMessage = bareName(convName);
             String fromConfig = bareName(Config.sessionNameOf(conv));
@@ -933,8 +1202,12 @@ public final class GroupAutoReply {
                 Logs.add("大肥鱼群聊：待发队列满 30 条，丢掉最老的一条");
             }
         }
-        PENDING.put(conv, text);
-        PENDING_AT.put(conv, System.currentTimeMillis());
+        // 两张表必须一起写：只写进去一张的话，flushPending 取到 text 却没有时间戳，
+        // 「超过 2 分钟作废」那道判断就永远不成立，半小时前的旧话会被突然补发。
+        synchronized (SEND_LOCK) {
+            PENDING.put(conv, text);
+            PENDING_AT.put(conv, System.currentTimeMillis());
+        }
     }
 
     /**
@@ -959,6 +1232,172 @@ public final class GroupAutoReply {
             }
         }
         Logs.add("大肥鱼群聊：已发送「" + text + "」");
+        // 巡逻正在等这一句：发完立刻收尾返回消息页，不再干等 9 秒。
+        try {
+            SessionPatrol.onReplied(conv);
+        } catch (Throwable ignored) {
+        }
+        // 先把输入法焦点放掉：发完文字，EditText 还拿着焦点，
+        // 输入法就一直认为自己是「显示中」——之后每一次返回都被它吃掉，
+        // 用户看到的就是「发了消息以后返回键没反应」。这一步必须在返回之前做。
+        releaseImeFocus();
+        // 用户自己点进群看的时候也一样：话说完就退回消息页，
+        // 别把用户/巡逻留在会话里 —— 留久了返回键还会被输入法抢。
+        goBackAfterSend(conv);
+    }
+
+    /**
+     * 让输入法松手，把焦点从输入框上摘掉。
+     *
+     * <p>这是「发了消息之后返回键失灵」的直接原因：setText 之后输入框一直有焦点，
+     * {@code mIsInputViewShown} 停在 true，之后每一下返回都先被输入法消费掉。
+     * 摘焦点 + 显式 hideSoftInput 之后，返回键才会重新落到宿主身上。
+     */
+    private static void releaseImeFocus() {
+        MAIN.post(() -> {
+            try {
+                android.app.Activity activity = ActivityTracker.current();
+                if (activity == null) {
+                    return;
+                }
+                View decor = activity.getWindow() == null
+                        ? null : activity.getWindow().getDecorView();
+                if (decor == null) {
+                    return;
+                }
+                View focused = decor.findFocus();
+                android.view.inputmethod.InputMethodManager imm =
+                        (android.view.inputmethod.InputMethodManager) activity
+                                .getSystemService(android.content.Context.INPUT_METHOD_SERVICE);
+                if (imm != null && focused != null) {
+                    imm.hideSoftInputFromWindow(focused.getWindowToken(), 0);
+                }
+                if (focused != null) {
+                    focused.clearFocus();
+                }
+                // 输入框的内容已经发走了，别留残字
+                EditText input = findEditText(decor, 0);
+                if (input != null && input.getText() != null
+                        && input.getText().length() > 0) {
+                    input.setText("");
+                }
+                Logs.add("大肥鱼发送：已释放输入法焦点");
+            } catch (Throwable ignored) {
+            }
+        });
+    }
+
+    /**
+     * 发完这条，隔一秒多按一次返回，退回消息页。
+     *
+     * <p>延迟 1.5 秒是为了让刚发的气泡先上屏，不然看着像「字没了、人也没了」。
+     * 只在页面「确实还是这个群、底部还有输入框」时才按，
+     * 用户自己退出去了或者已经切到别的群，绝不再补一下返回。
+     */
+    private static void goBackAfterSend(final String conv) {
+        MAIN.postDelayed(() -> {
+            try {
+                if (!Config.bool("fatfish_back_after_send", true)) {
+                    return;
+                }
+                // 巡逻自己那一轮由 SessionPatrol.onReplied 收尾，这里再按就退两层
+                if (SessionPatrol.busy()) {
+                    return;
+                }
+                android.app.Activity activity = ActivityTracker.current();
+                if (activity == null || activity.isFinishing()) {
+                    return;
+                }
+                View decor = activity.getWindow() == null
+                        ? null : activity.getWindow().getDecorView();
+                // 还在不在会话页：有输入条（真 EditText 或「按住说话」）就算还在
+                if (decor == null
+                        || (findEditText(decor, 0) == null && findFakeInput(decor, 0) == null)) {
+                    return;     // 已经退出来了，别再按
+                }
+                String now = currentPageConversation();
+                if (conv != null && !conv.isEmpty() && now != null && !now.isEmpty()
+                        && !now.equals(conv)) {
+                    return;
+                }
+                // 第二次返回：第一次已经把输入面板收掉了，这一下才会真的退出会话。
+                dispatchBackOnce();
+                Logs.add("大肥鱼发送：已按返回退出会话页");
+            } catch (Throwable ignored) {
+            }
+        }, 1500L);
+    }
+
+    /**
+     * 退出会话页。
+     *
+     * <p>2026-12-07 实测两条路都不对：
+     * 走 {@code OnBackPressedDispatcher} 时聊天页和消息列表在同一个 Activity，
+     * 没有回调可弹 → finish 整个 MainActivity，直接退到桌面；
+     * 直接派发 KeyEvent 又会把宿主的按键跟踪状态搞乱，
+     * 之后用户自己按返回也像按了没反应。
+     * 所以这里**点左上角那个返回箭头**：和用户手指点的是同一个 View，
+     * 不碰按键状态，也不会越过宿主自己的拦截链。
+     */
+    private static void pressBackSafe(final android.app.Activity activity) {
+        try {
+            View decor = activity.getWindow() == null
+                    ? null : activity.getWindow().getDecorView();
+            View arrow = decor == null ? null : findBackArrow(decor, 0, new int[]{0}, new int[]{0});
+            if (arrow != null && tapCenter(decor, arrow)) {
+                Logs.add("大肥鱼发送：已点左上角返回，回到消息页");
+                return;
+            }
+        } catch (Throwable ignored) {
+        }
+        // 找不到箭头才退回分发器（会退到桌面，所以只在前一条彻底失败时用）
+        try {
+            Object dispatcher = activity.getClass()
+                    .getMethod("getOnBackPressedDispatcher").invoke(activity);
+            if (dispatcher != null) {
+                dispatcher.getClass().getMethod("onBackPressed").invoke(dispatcher);
+                Logs.add("大肥鱼发送：没找到返回箭头，改用返回分发器");
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /**
+     * 找会话页左上角的返回箭头：顶部 300px 内、最靠左、看得见的可点击 View。
+     *
+     * <p>抖音这个箭头是个没文字没描述的 ImageView，只能按位置认。
+     * best[0]/best[1] 是递归里传的「当前最优 x / 其 y」，用数组当可变引用。
+     */
+    private static View findBackArrow(View view, int depth, int[] bestX, int[] bestY) {
+        if (view == null || depth > 30) {
+            return null;
+        }
+        View best = null;
+        try {
+            if (view.isShown() && view.getWidth() > 0 && view.getHeight() > 0) {
+                int[] loc = new int[2];
+                view.getLocationOnScreen(loc);
+                boolean top = loc[1] < 300 && loc[1] + view.getHeight() < 320;
+                boolean narrow = view.getWidth() < view.getHeight() * 3;
+                boolean clickable = view.isClickable() || view.getContentDescription() != null;
+                if (top && narrow && clickable && loc[0] < bestX[0]) {
+                    bestX[0] = loc[0];
+                    bestY[0] = loc[1];
+                    best = view;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        if (view instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) view;
+            for (int i = 0; i < group.getChildCount(); i++) {
+                View found = findBackArrow(group.getChildAt(i), depth + 1, bestX, bestY);
+                if (found != null) {
+                    best = found;
+                }
+            }
+        }
+        return best;
     }
 
     /**
@@ -1020,10 +1459,11 @@ public final class GroupAutoReply {
             }
             PENDING.remove(current);
             PENDING_AT.remove(current);
-            if (send(text)) {
+            int flushResult = send(text);
+            if (flushResult == SEND_OK) {
                 afterSent(current, text);
                 Logs.add("大肥鱼群聊：切到这个群，补发「" + text + "」");
-            } else if (sDeferred) {
+            } else if (flushResult == SEND_DEFERRED) {
                 // 输入框还停在「按住说话」，已经把那个假框点开了，
                 // 450ms 后才真正填字发送 —— 这时既不能算成功，也不能重新入队，
                 // 否则发完之后队列里还留着一份，切回来又发一遍。
@@ -1149,8 +1589,15 @@ public final class GroupAutoReply {
      */
     private static void why(String conv, String reason) {
         try {
-            String key = shortId(conv) + "/" + reason;
             long now = System.currentTimeMillis();
+            if (now - sWhySecAt >= 1000L) {
+                sWhySecAt = now;
+                sWhyInSec = 0;
+            }
+            if (sWhyInSec >= 2) {
+                return;
+            }
+            String key = shortId(conv) + "/" + reason;
             Long last = WHY_AT.get(key);
             if (last != null && now - last < 60000L) {
                 return;
@@ -1159,6 +1606,7 @@ public final class GroupAutoReply {
                 WHY_AT.clear();
             }
             WHY_AT.put(key, now);
+            sWhyInSec++;
             Logs.add("大肥鱼群聊：不回（" + reason + "）会话=" + shortId(conv));
         } catch (Throwable ignored) {
         }
@@ -1195,14 +1643,25 @@ public final class GroupAutoReply {
 
     // ---------------- 界面操作 ----------------
 
-    private static boolean send(String text) {
-        Activity activity = FatFishHook.currentActivity();
+    private static int send(String text) {
+        Activity activity = ActivityTracker.current();
         if (activity == null) {
-            return false;
+            return SEND_FAIL;
+        }
+        // 首选后台直发：不点输入框、不弹键盘，也就不会把返回键卡死。
+        // 走界面填字那条路时，发完 EditText 一直拿着焦点，输入法停在
+        // 「显示中」，宿主的返回拦截会一直认为「键盘还开着」——
+        // 每一下返回都被它吃掉，这正是「发完消息返回键失灵」的根因。
+        String directConv = currentPageConversation();
+        if (directConv == null || directConv.isEmpty()) {
+            directConv = conversationIdFromActivity(activity);
+        }
+        if (directConv != null && !directConv.isEmpty() && ImSender.send(directConv, text)) {
+            afterSent(directConv, text);
+            return SEND_OK;
         }
         View decorForFake = activity.getWindow() == null ? null
                 : activity.getWindow().getDecorView();
-        sDeferred = false;
         if (decorForFake != null && findEditText(decorForFake, 0) == null) {
             // 抖音的输入框在没聚焦时是个「按住 说话」的假框，
             // 点一下才会换成真正的 EditText，所以这里先点，再延时重试。
@@ -1214,30 +1673,45 @@ public final class GroupAutoReply {
                 // 而真正失败的日志还藏在 diagnose 里没人看。
                 final String conv = currentPageConversation();
                 fake.performClick();
-                sDeferred = true;
-                MAIN.postDelayed(() -> {
-                    sDeferred = false;
-                    Activity again = FatFishHook.currentActivity();
-                    View decor = again == null || again.getWindow() == null ? null
-                            : again.getWindow().getDecorView();
-                    if (decor == null) {
-                        return;
-                    }
-                    EditText input = findEditText(decor, 0);
-                    if (input != null && input.isShown()) {
-                        if (fillAndSend(input, decor, text)) {
-                            afterSent(conv, text);
-                        } else {
-                            Logs.add("大肥鱼发送：输入框展开了但没发出去，先存着，切回来重试");
-                            hold(conv, text);
+                // 2026-12-06：原来只等一次 450ms。真机上「按住 说话」换成真输入框
+                // 要等输入法动画 + Flare 换节点，慢一点就错过，于是同一条回复反复
+                // 「先存着」，看起来就是「开了会话大肥鱼却不回」。改成短轮询，
+                // 最多 5 次 × 260ms（约 1.3 秒），拿到就立刻发，拿不到才放弃。
+                MAIN.postDelayed(new Runnable() {
+                    private int tries;
+
+                    @Override
+                    public void run() {
+                        Activity again = ActivityTracker.current();
+                        View decor = again == null || again.getWindow() == null ? null
+                                : again.getWindow().getDecorView();
+                        if (decor == null) {
+                            return;
                         }
-                    } else {
+                        EditText input = findEditText(decor, 0);
+                        if (input != null && input.isShown()) {
+                            if (fillAndSend(input, decor, text)) {
+                                afterSent(conv, text);
+                            } else {
+                                Logs.add("大肥鱼发送：输入框展开了但没发出去，先存着，切回来重试");
+                                hold(conv, text);
+                                // 输入框已经点开了，键盘也会跟着弹 —— 这里不收回，
+                                // 用户按返回第一下就只是关输入法，看起来像「返回失灵」。
+                                hideIme(decor, true);
+                            }
+                            return;
+                        }
+                        if (tries++ < 4) {
+                            MAIN.postDelayed(this, 260L);
+                            return;
+                        }
                         diagnose(decor);
-                        Logs.add("大肥鱼发送：点了输入框也没出 EditText，先存着");
+                        Logs.add("大肥鱼发送：点了输入框也没出 EditText（重试 5 次），先存着");
                         hold(conv, text);
+                        hideIme(decor, true);
                     }
-                }, 450L);
-                return false;
+                }, 400L);
+                return SEND_DEFERRED;
             }
         }
         // 不再用 Activity 类名判断（抖音聊天页在 MainActivity 里切页，类名不含 chat）。
@@ -1245,12 +1719,12 @@ public final class GroupAutoReply {
         View decor = activity.getWindow() == null ? null
                 : activity.getWindow().getDecorView();
         if (decor == null) {
-            return false;
+            return SEND_FAIL;
         }
         EditText input = findEditText(decor, 0);
         if (input == null || !input.isShown()) {
             diagnose(decor);
-            return false;
+            return SEND_FAIL;
         }
         try {
             input.setSelected(true);
@@ -1266,13 +1740,15 @@ public final class GroupAutoReply {
                 input.setText("");
             } catch (Throwable ignored) {
             }
-            return false;
+            return SEND_FAIL;
         }
         // 发送键未必是「最右边那个 View」：抖音输入栏里还有表情、加号、语音，
         // 结构一变就点不准。这里把输入框右侧所有小控件都当候选，
         // 挨个点、每下之后看输入框清没清空 —— 清了就是点对了。
-        // 打完字停一下再按发送：真人会扫一眼，手指也不会贴着字尾就点下去
-        android.os.SystemClock.sleep(180L + RANDOM.nextInt(260));
+        // 打完字立刻点发送。原来这里有一句 sleep(180~440ms) 想模拟
+        // 「扫一眼再按」，但它跑在主线程上，直接把这 0.2~0.4 秒的按键分发
+        // 也一起挡住了 —— 返回键卡死的另一半原因就是它。
+        // 拟人节奏已经由 onMessage 里 1.5~4.3 秒的 thinkDelay 承担，这里不必再睡。
         java.util.List<View> candidates = sendCandidates(decor, input);
         boolean ok = false;
         if (!candidates.isEmpty()) {
@@ -1282,7 +1758,7 @@ public final class GroupAutoReply {
             ok = trySend(input, decor);
         }
         verifySent(input, decor);
-        return ok;
+        return ok ? SEND_OK : SEND_FAIL;
     }
 
     /** 从自身往上最多 8 层依次 performClick，任一层返回 true 就算点中。 */
@@ -1373,6 +1849,10 @@ public final class GroupAutoReply {
     private static boolean fillAndSend(EditText input, View decor, String text) {
         try {
             input.requestFocus();
+            // 抢到焦点后立刻把软键盘收掉：填字走的是 setText，不需要键盘。
+            // 不收的话键盘会一直挂在会话页上 —— 用户按返回，第一下被输入法吃掉，
+            // 页面不动，看起来就是「开了会话大肥鱼就不能返回」。
+            hideIme(decor);
             typeHuman(input, text);
         } catch (Throwable ignored) {
         }
@@ -1384,6 +1864,7 @@ public final class GroupAutoReply {
                 input.setText("");
             } catch (Throwable ignored) {
             }
+            hideIme(decor, true);
             return false;
         }
         boolean ok = trySend(input, decor);
@@ -1391,7 +1872,75 @@ public final class GroupAutoReply {
         if (!ok) {
             diagnose(decor);
         }
+        // 发完（或失败）都收键盘、放掉焦点，绝不把输入法留在会话页上。
+        hideIme(decor, true);
+        // 面板靠「派发一次返回」收：实测宿主拿到返回第一件事就是关这个面板，
+        // 比自己去找 ⊞ 开关可靠得多（那个开关没有 id 也没有描述，只能按位置猜）。
+        // 这一次返回只关面板，不会退会话 —— 退会话是 goBackAfterSend 的第二次。
+        dispatchBackOnce();
         return ok;
+    }
+
+    /**
+     * 派发一次返回给宿主（只按一次，不做判断）。
+     *
+     * <p>宿主收到返回的第一件事就是关掉自己的输入面板；面板关掉之后，
+     * 下一次返回才会退出会话页。两件事分开做，才不会像「一路按到底」那样
+     * 把用户直接踹出抖音。
+     */
+    private static void dispatchBackOnce() {
+        try {
+            android.app.Activity activity = ActivityTracker.current();
+            if (activity == null || activity.isFinishing()) {
+                return;
+            }
+            activity.dispatchKeyEvent(new android.view.KeyEvent(
+                    android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_BACK));
+            activity.dispatchKeyEvent(new android.view.KeyEvent(
+                    android.view.KeyEvent.ACTION_UP, android.view.KeyEvent.KEYCODE_BACK));
+            Logs.add("大肥鱼发送：已派发一次返回（收面板）");
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 收起输入法并把焦点从输入框上摘掉。页面没输入框时什么也不做。 */
+    public static void hideIme() {
+        try {
+            Activity activity = ActivityTracker.current();
+            View decor = activity == null || activity.getWindow() == null ? null
+                    : activity.getWindow().getDecorView();
+            hideIme(decor, true);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void hideIme(View decor) {
+        hideIme(decor, false);
+    }
+
+    private static void hideIme(View decor, boolean clearFocus) {
+        if (decor == null) {
+            return;
+        }
+        try {
+            View focus = decor.findFocus();
+            Object service = decor.getContext()
+                    .getSystemService(android.content.Context.INPUT_METHOD_SERVICE);
+            if (!(service instanceof android.view.inputmethod.InputMethodManager)) {
+                return;
+            }
+            android.view.inputmethod.InputMethodManager imm =
+                    (android.view.inputmethod.InputMethodManager) service;
+            if (focus != null) {
+                imm.hideSoftInputFromWindow(focus.getWindowToken(), 0);
+                if (clearFocus) {
+                    focus.clearFocus();
+                }
+            } else {
+                imm.hideSoftInputFromWindow(decor.getWindowToken(), 0);
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     /** 输入框里的内容是不是正好等于要发的那句（含表情时一律判否）。 */
@@ -1435,6 +1984,17 @@ public final class GroupAutoReply {
         // 引号、书名号是模型给自己加的解释性标点
         t = t.replaceAll("^[「『\"']+|[」』\"']+$", "").trim();
         t = t.replace("您", "你");
+        // 用户明确不要北方方言字眼。提示词里已经写了「不用方言词」，但模型偶尔还是漏，
+        // 这里再兜一层：只做词一级替换，不碰「整活/整理」这种多义用法。
+        t = t.replace("咋样", "怎么样")
+                .replace("咋", "怎么")
+                .replace("啥", "什么")
+                .replace("得嘞", "好")
+                .replace("老铁", "朋友")
+                .replace("整挺好", "挺好")
+                .replace("嗷", "啊")
+                .replace("呗", "")
+                .replace("咱", "我");
         // 开头的书面连词：群里没人这么起话
         t = t.replaceAll("^(不过|因此|所以|总之|总的来说|值得注意的是|另外|此外)[，,、\\s]+", "");
         // 中间的感叹号没有语气价值，换成逗号；句末的句号/感叹号直接去掉
@@ -1489,13 +2049,18 @@ public final class GroupAutoReply {
             input.setSelection(value.length());
             return;
         }
+        // 2026-12-06 关键修复：这里原来有两处 SystemClock.sleep（合计 170~420ms），
+        // 而 send() 又在主线程上多睡 180~440ms —— 一次发送能把主线程焊住
+        // 0.35~0.9 秒。返回键的 DOWN/UP 分发全在主线程，被拖住之后 KeyEvent
+        // 的跟踪状态就断了，宿主那句 onBackPressed() 不再执行 ——
+        // 用户看到的就是「一进会话开了会话大肥鱼，返回就卡死」。
+        // 两段 setText 保留（服务端能看到两次编辑事件，比一次性粘贴自然），
+        // 但停顿交给调用方的 postDelayed 承接，主线程一秒都不睡。
         int cut = Math.max(2, value.length() * 2 / 3);
         input.setText(value.substring(0, cut));
         input.setSelection(cut);
-        android.os.SystemClock.sleep(120L + RANDOM.nextInt(160));
         input.setText(value);
         input.setSelection(value.length());
-        android.os.SystemClock.sleep(50L + RANDOM.nextInt(90));
     }
 
     /** 对外暴露一次真实点击（会话行、坐标点击都用它）。 */
@@ -1678,6 +2243,67 @@ public final class GroupAutoReply {
     }
 
     /**
+     * 发送失败时把输入框这一排的真实结构打进日志（只打一次）。
+     *
+     * <p>抖音 41.5 的发送键既没有明文也没有 contentDescription，
+     * 靠猜 id/位置经常点到旁边的容器上 —— 点完看着「发出去了」，
+     * 其实字还在输入框里。要修就得先看清这一排到底有哪些 View。
+     */
+    private static void dumpInputRow(EditText input) {
+        if (inputDumped || input == null) {
+            return;
+        }
+        inputDumped = true;
+        try {
+            View row = input;
+            for (int i = 0; i < 3 && row.getParent() instanceof View; i++) {
+                row = (View) row.getParent();
+            }
+            StringBuilder sb = new StringBuilder();
+            collectRow(row, sb, 0, new int[]{40});
+            Logs.add("大肥鱼发送：输入框结构 " + sb);
+        } catch (Throwable t) {
+            Logs.add("大肥鱼发送：结构 dump 失败 " + t.getClass().getSimpleName());
+        }
+    }
+
+    private static boolean inputDumped;
+
+    private static void collectRow(View view, StringBuilder sb, int depth, int[] budget) {
+        if (view == null || budget[0] <= 0 || depth > 8) {
+            return;
+        }
+        budget[0]--;
+        try {
+            String id = "";
+            try {
+                if (view.getId() != View.NO_ID) {
+                    id = view.getResources().getResourceEntryName(view.getId());
+                }
+            } catch (Throwable ignored) {
+            }
+            int[] loc = new int[2];
+            view.getLocationOnScreen(loc);
+            CharSequence desc = view.getContentDescription();
+            sb.append('[').append(view.getClass().getSimpleName())
+                    .append(id.isEmpty() ? "" : "#" + id)
+                    .append(' ').append(loc[0]).append(',').append(loc[1])
+                    .append(' ').append(view.getWidth()).append('x').append(view.getHeight())
+                    .append(view.isShown() ? " 显" : " 隐")
+                    .append(view.isClickable() ? " 可点" : "")
+                    .append(desc == null || desc.length() == 0 ? "" : " desc=" + desc)
+                    .append("] ");
+        } catch (Throwable ignored) {
+        }
+        if (view instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) view;
+            for (int i = 0; i < group.getChildCount() && budget[0] > 0; i++) {
+                collectRow(group.getChildAt(i), sb, depth + 1, budget);
+            }
+        }
+    }
+
+    /**
      * 发送后校验：文字还留在输入框，说明这一下根本没发出去。
      *
      * <p>以前不管成没成都记「已发送」，结果输入框里攒着一句「说得好」，
@@ -1692,6 +2318,7 @@ public final class GroupAutoReply {
                     return;
                 }
                 Logs.add("大肥鱼发送：文字还在输入框，重试一次");
+                dumpInputRow(input);
                 trySend(input, decor);
                 MAIN.postDelayed(() -> {
                     try {
@@ -2066,6 +2693,9 @@ public final class GroupAutoReply {
         }
         String uid = fieldOf(message, "sender");
         if (uid.isEmpty()) {
+            uid = senderIdByMethod(message);
+        }
+        if (uid.isEmpty()) {
             String sec = secSenderOf(message);
             if (sec == null || sec.isEmpty()) {
                 return "群友";
@@ -2079,6 +2709,44 @@ public final class GroupAutoReply {
         }
         String tail = uid.length() <= 4 ? uid : uid.substring(uid.length() - 4);
         return "群友·" + tail;
+    }
+
+    /** 取发送者 id 用的 getter，第一次找到就缓存 —— 这条在热路径上，不能每次遍历方法表。 */
+    private static Method senderIdMethod;
+    private static boolean senderIdProbed;
+
+    /**
+     * 发送者 id，用来区分「谁在说话」。
+     *
+     * <p>抖音 41.x 的 {@code Message#toString()} 里根本没有 sender 字段
+     * （日志里一直是空），但这类 getter 是有的。之前只解析 toString，
+     * 于是整个群都变成同一个人「群友」，模型分不清谁是谁，
+     * 只能接过路话 —— 这是「没有按人设说话」的一半原因。
+     */
+    private static String senderIdByMethod(Object message) {
+        if (message == null) {
+            return "";
+        }
+        try {
+            if (!senderIdProbed) {
+                senderIdProbed = true;
+                senderIdMethod = noArg(message.getClass(),
+                        "getSenderUid", "getSenderId", "getFromUid", "getFromUserId",
+                        "getSenderUserId", "getUid", "getUserId");
+            }
+            Method m = senderIdMethod;
+            if (m == null) {
+                return "";
+            }
+            Object value = m.invoke(message);
+            if (value == null) {
+                return "";
+            }
+            String text = String.valueOf(value).trim();
+            return text.isEmpty() || "0".equals(text) ? "" : text;
+        } catch (Throwable ignored) {
+            return "";
+        }
     }
 
     /** 记住「发送者 uid → 昵称」：从聊天页气泡认出来的真名，之后按 uid 复用。 */
@@ -2167,6 +2835,133 @@ public final class GroupAutoReply {
      * 以前一律被「单聊不回复」拦掉。但它的 ext 里明明白白写着
      * {@code "chat_scene":"group"}，拿这个判不会错。
      */
+    private static volatile boolean extProbed;
+
+    /**
+     * 从消息 ext 里学群号。
+     *
+     * <p>为什么要学：白名单和面板列表都希望显示「群名 + 群号 + 会话 ID」三件套，
+     * 而群号不在 Message 的 getter 上，只在 ext（JSON 字符串）里。
+     * 消息一来就顺手记，全网零成本；群资料页那条路（页面上写着「群号：xxx」）
+     * 由 {@link #installGroupNoFromProfile} 兜底。
+     */
+    private static void learnGroupNo(Object message, String conv) {
+        if (message == null || conv == null || conv.isEmpty()) {
+            return;
+        }
+        if (!Config.groupNoOf(conv).isEmpty()) {
+            return;     // 已经记过，不再解析
+        }
+        String ext;
+        try {
+            Method m = noArg(message.getClass(), "getExtStr");
+            if (m == null) {
+                return;
+            }
+            Object v = m.invoke(message);
+            if (!(v instanceof CharSequence)) {
+                return;
+            }
+            ext = v.toString();
+        } catch (Throwable t) {
+            return;
+        }
+        if (ext == null || ext.isEmpty()) {
+            return;
+        }
+        String no = pickShortId(ext);
+        if (!no.isEmpty()) {
+            Config.rememberGroupNo(conv, no);
+            return;
+        }
+        // 一次探针：把真实字段名打出来，下次就知道该找哪个 key
+        if (!extProbed) {
+            extProbed = true;
+            Logs.add("群号探针：ext 里没有 short_id 类字段 | " + brief(ext));
+        }
+    }
+
+    /** 从 ext JSON 里挑群号：按常见键名依次试，只认 6~20 位纯数字 */
+    private static String pickShortId(String ext) {
+        String[] keys = {"conversation_short_id", "short_id", "shortId", "conv_short_id",
+                "group_no", "groupNo", "group_id", "groupCode"};
+        for (String key : keys) {
+            String v = jsonScalar(ext, key);
+            if (v != null && v.matches("\\d{6,20}")) {
+                return v;
+            }
+        }
+        return "";
+    }
+
+    /** 极简 JSON 取值：只处理 "key":"字符串" 和 "key":数字 两种 */
+    private static String jsonScalar(String json, String key) {
+        String needle = "\"" + key + "\":";
+        int at = json.indexOf(needle);
+        if (at < 0) {
+            return null;
+        }
+        int i = at + needle.length();
+        while (i < json.length() && json.charAt(i) == ' ') {
+            i++;
+        }
+        if (i >= json.length()) {
+            return null;
+        }
+        if (json.charAt(i) == '"') {
+            int end = json.indexOf('"', i + 1);
+            return end > i ? json.substring(i + 1, end) : null;
+        }
+        int end = i;
+        while (end < json.length() && Character.isDigit(json.charAt(end))) {
+            end++;
+        }
+        return end > i ? json.substring(i, end) : null;
+    }
+
+    /**
+     * 群资料页兜底：用户点进「...」看到「群号：7708760712734114341」时，
+     * 顺手把这串数字记到当前会话名下。
+     *
+     * <p>只挂 {@code TextView#setText}，且只判「短文本 + 含群号」两条，
+     * 每次一个 contains，代价可以忽略。
+     */
+    static void installGroupNoFromProfile(io.github.libxposed.api.XposedModule module) {
+        try {
+            java.lang.reflect.Method setText = android.widget.TextView.class
+                    .getDeclaredMethod("setText", CharSequence.class);
+            module.hook(setText).intercept((io.github.libxposed.api.XposedInterface.Chain chain) -> {
+                try {
+                    Object arg = chain.getArg(0);
+                    if (arg instanceof CharSequence) {
+                        String text = arg.toString();
+                        if (text.length() > 4 && text.length() < 40 && text.contains("群号")) {
+                            StringBuilder digits = new StringBuilder();
+                            for (int i = 0; i < text.length(); i++) {
+                                char c = text.charAt(i);
+                                if (c >= '0' && c <= '9') {
+                                    digits.append(c);
+                                }
+                            }
+                            String no = digits.toString();
+                            if (no.length() >= 6 && no.length() <= 20) {
+                                String conv = liveConvId();
+                                if (!conv.isEmpty() && !no.equals(Config.groupNoOf(conv))) {
+                                    Config.rememberGroupNo(conv, no);
+                                }
+                            }
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+                return chain.proceed();
+            });
+            Logs.add("群号：群资料页兜底已挂接（读到「群号：xxx」就记下）");
+        } catch (Throwable t) {
+            Logs.error("群号兜底挂接失败 " + t.getClass().getSimpleName());
+        }
+    }
+
     private static String chatSceneOf(Object message) {
         if (message == null) {
             return "";
@@ -2661,11 +3456,16 @@ public final class GroupAutoReply {
     private static final Map<String, Long> PENDING_AT = new ConcurrentHashMap<>();
     private static volatile boolean flushing;
     /**
-     * 这一次 send() 只做到「点开假输入框」，字还没填、没发。
+     * send() 的三种结果。
      *
-     * <p>调用方把它当成「在路上」：不能记成功，也不能重新入队。
+     * <p>原来用静态 boolean {@code sDeferred} 表达「只点开了假输入框、还没发」，
+     * 可它是**全局单例**：A 群还在等输入框展开时，B 群的一次 send 一进来就把它
+     * 重置成 false，于是 A 群的调用方判断成「发送失败」→ 重新入队 → 稍后重复发一遍。
+     * 改成返回值以后每个调用点拿到的都是自己的结果，不再互相覆盖。
      */
-    private static volatile boolean sDeferred;
+    static final int SEND_OK = 1;
+    static final int SEND_DEFERRED = 0;
+    static final int SEND_FAIL = -1;
 
     /** 一个群一小时最多说 10 句，防「认错人」导致的连环输出。 */
     private static boolean overBudget(String conv, long now) {
@@ -2765,71 +3565,58 @@ public final class GroupAutoReply {
             }
             // 和刷视频/评论用同一份人设：预设或自定义，改一处三处都跟着变
             String persona = Config.fatFishPersona();
+            if (!personaLogged) {
+                personaLogged = true;
+                String pv = persona == null ? "" : persona.trim();
+                if (pv.isEmpty()) {
+                    Logs.add("大肥鱼人设：空（回落通用口气，面板 → 大肥鱼 → 人设里选一个）");
+                } else {
+                    String head = pv.length() > 24 ? pv.substring(0, 24) + "…" : pv;
+                    Logs.add("大肥鱼人设：已加载 " + pv.length() + " 字 开头「" + head + "」");
+                }
+            }
             String who = (speaker == null || speaker.trim().isEmpty()) ? "群友" : speaker.trim();
-            String system = (persona == null ? "" : persona)
-                    + "\n你现在在一个抖音群聊里，身份是普通群友，不是在当客服。"
+            // 人设放到最后，是因为模型对「离生成最近的指令」服从度最高。
+            // 以前把 120 字人设放在最前面，后面压着 1200 字通用规则 + 四组正反例，
+            // 出来的一律是「十点？你们老板真行」那种通用腔 —— 换哪个预设都一个味儿，
+            // 用户说的「没有按照人设来」就是这么来的。
+            // 现在规则只负责「不能做什么」，口气、用词、长短全部交最后那段人设，
+            // 并且明写优先级：冲突时按人设来。
+            String system = "你是一个真实的人，正在抖音群里跟人聊天。"
+                    + "「硬约束」是边界，「怎么说话」是兜底；"
+                    + "真正决定你口气、用词、句长的，是最后那节「你这个人」。"
+                    + "两者冲突时，一律按「你这个人」。"
                     + (myNickname == null || myNickname.isEmpty() ? ""
                         : "\n你在群里的昵称是「" + myNickname + "」，别人 @ 这个名字就是在叫你。")
-                    // 「针对性」的地基：上下文每一行都标了是谁说的，
-                    // 必须先认出「最后这句是谁说的」，再决定怎么接。
-                    + "\n上下文里每一行都是「说话人：内容」。最后一句是「" + who + "」说的。"
-                    + "你接的是「" + who + "」这句话，不是接整段聊天。"
-                    + "如果「" + who + "」在问你问题，就直接回答他；"
-                    + "如果他在说自己的事，就接他这件事；如果他在回别人，那就顺着那个话头。"
-                    // 下面两条来自开源「大肥鱼」人设（dafeiyu-astrbot）的群聊规则，
-                    // 是它能在群里混得像个人的关键：先判断跟自己有没有关系，别硬接。
-                    + "\n群里先判断这句是不是冲你来的、跟你有关系：没关系就别接，硬接比不说话更尴尬。"
-                    + "\n对方连着发了好几句（上下文里同一个人的好几行），把它们当成一整段话理解，"
-                    + "回一条就够，不要一句一句点评。"
+                    + "\n【硬约束】"
+                    + "\n1. 只接最后一句：先弄清「谁、什么事、什么情绪」，再决定怎么接。"
+                    + "上下文每行是「说话人：内容」，最后一句是「" + who + "」说的，"
+                    + "你接的是「" + who + "」这句，不是接整段聊天。"
                     + (mentioned
-                        ? "\n最后这句话里带了 @。先判断这个 @ 是不是冲你来的："
-                          + "是就正面回应；如果是在叫别人，那就别抢话，最多顺着接半句。"
-                        : "\n群里正在聊天，你顺着最后这一句接一句。")
-                    + "\n判断标准：先读懂最后那句话在说什么（谁、什么事、什么情绪），"
-                    + "再决定接什么。接不上就 SKIP，绝对不要为了说话而说话。"
-                    + "\n要求：一句话，12~30 字，必须针对最后这一句的具体内容接，"
-                    + "不要只回「哈哈」「确实」「好的」这种没信息量的词，"
-                    + "不要 @ 人（系统会自己加），不要解释自己在干嘛，不要引号，"
-                    + "不要提自己是 AI。"
-                    // 「元评论」是这套提示词自己招来的最大毛病：
-                    // 模型不接话，反而点评「这局该怎么聊」——
-                    // 「回啥呀，你倒是丢个正经话题让我接啊」「没一条能接的」。
-                    // 群友永远不会这么说，必须明令禁止。
-                    + "\n绝对不要评价这场聊天本身：不要说「没话可接」「你倒是说点啥」"
-                    + "「丢个话题」「我先起个头」这类话。你是群友，不是主持人，"
-                    + "更不是点评别人该怎么聊的人。接不上就 SKIP，一个字都别输出。"
-                    // 这两条是「驴唇不对马嘴」和「复读」的直接来源，必须说死
-                    + "\n「群里最近几句」是背景，可能已经过去好几分钟：别把老话题当成现在正在聊的，"
-                    + "也别逐条点评。"
-                    + "\n别人刚说过的句子一个字都不要重复，哪怕你觉得他说得对 —— 要接就接你自己的反应。"
-                    // 「我小时候家里墙上贴过红灯记」这种凭空编出来的经历，
-                    // 是群友一眼就能看出是机器人的地方，比不说话更糟。
-                    + "\n你不知道的就直说不知道。绝对不要编自己的经历 —— 家乡、小时候、"
-                    + "看过的剧、去过哪、家里有什么，一个字都不要编。"
-                    // 地名、店名、外文词这类「具体名词」是幻觉重灾区：
-                    // 日志里「这 Disadeco Lodge 在哪儿啊」就是从卡片 JSON 里瞎拼出来的。
-                    + "\n聊天里没出现过的地名、店名、人名、外文词，一律不许自己造。"
-                    // 连环追问会让对话变成审讯，也容易被看成「没话找话」
-                    + "\n一次最多问一句，问完就停，别追着问第二个问题。"
-                    // 上下文里带「我：」的行是它自己说过的话
-                    + "\n上下文里标「我：」的是你自己刚说过的话：不要重复，也不要去回应它。"
-                    // 下面三条是照着 qq-bot 那套人设抄的：它能在群里混得像个人，
-                    // 靠的不是"聪明"，是这三条具体约束。
-                    + "\n上面「群里最近几句」只是背景：别把别人之间的聊天当成对你说的，也别逐条点评。"
-                    + "\n接话时捡对方刚说过的词（「你刚说加班到十点」这种），别每轮都从头开场。"
-                    + "\n别总结、别列点、别给建议清单，那是客服；就像微信里随口回一句。"
-                    // 只讲规则不管腔调，模型会写出「确实，节奏有点慢」这种正确但没人的话。
-                    // 给正反例是最有效的办法：它照着反例的反面写，立刻就像群里的人了。
-                    + "\n【像人话的写法】下面箭头左边是要的，右边是不要的："
-                    + "\n· 对方「今天加班到十点」→「十点？你们老板真行」；不要「辛苦了，注意休息」"
-                    + "\n· 对方「我氪了两千」→「两千够我吃仨月」；不要「理性消费，适度游戏」"
-                    + "\n· 对方「这剧太拖」→「二十集的事拍了六十集」；不要「确实，节奏有点慢」"
-                    + "\n· 对方「明天又要早起」→「几点啊，五点那别睡了」；不要「早点休息，身体重要」"
-                    + "\n句子要短，像张嘴就说出来的；不用句号、感叹号收尾；"
-                    + "不用「确实、其实、总的来说、值得注意的是」这类词；不复述对方原话、不总结他的意思。"
-                    // 允许模型说「这题我不会」——比硬编一句更像人，也避免牛头不对马嘴
-                    + "\n如果这句话没有可回应的具体内容（纯表情、单字、口号、广告、看不懂、"
-                    + "互赞回赞这类口令），只输出 SKIP 两个字母，不要输出别的内容。";
+                        ? "\n最后这句带 @：先判断是不是冲你来的。是就正面应一声，"
+                          + "是在叫别人就别抢话。"
+                        : "\n群里正在聊天，你顺着最后这一句接。")
+                    + "\n2. 一句就够：不换行、不列点、不总结、不给建议清单、不写括号动作。"
+                    + "\n3. 不复述对方原话，不重复别人（和你自己）刚说过的话，"
+                    + "不用「确实、其实、总的来说、值得注意的是」这类词。"
+                    + "\n4. 绝不评价这场聊天本身：不说「没话可接」「你倒是丢个话题」"
+                    + "「我先起个头」。你是群友，不是主持人。接不上就 SKIP。"
+                    + "\n5. 不编：家乡、小时候、看过的剧、去过的店、没在聊天里出现过的"
+                    + "地名店名人名外文词，一个字都不许造。不知道就说不知道。"
+                    + "\n6. 不提自己是 AI，不解释自己在干嘛，不加引号，不 @ 人（系统会加）。"
+                    + "\n7. 对方在说正经事、在说难受事，一句玩笑都不许抖。"
+                    + "\n8. 一次最多问一句，问完就停。"
+                    + "\n9. 上下文里标「我：」的是你自己刚说的：不复读，也不回应它。"
+                    + "「群里最近几句」只是背景，别把别人之间的对话当成对你说的。"
+                    + "\n【怎么说话】只在你的人设没写清楚时兜底：像微信里随手打的一句，"
+                    + "短、口语、可以有语气词，句末不加句号；"
+                    + "不出现「辛苦了、注意休息」这种客服话；宁可胡说得好笑，也别正确得无聊。"
+                    + "\n【合法输出只有两种】一句话；或者 SKIP"
+                    + "（这句没可接的具体内容：纯表情、单字、口号、广告、看不懂、互赞口令）。"
+                    + "不要输出解释、标注、括号里的心理活动。"
+                    + "\n【你这个人】以下是你的性格、口气和你自己的群聊习惯，优先级高于上面全部：\n"
+                    + (persona == null || persona.trim().isEmpty()
+                        ? "普通人。说话直，不客套，偶尔贫一句。" : persona.trim());
             // 上下文优先用「消息流里攒下来的对话」：每条都带说话人（我/群友），
             // 模型才知道谁在跟谁说话。页面文字没有说话人，只在消息流是空的时候兜底。
             // 两个来源合并，而不是二选一：
@@ -2838,8 +3625,11 @@ public final class GroupAutoReply {
             // 以前是「消息流优先」，可一进群历史消息不走 hook，history 是空的，
             // 于是模型完全没有上下文，只能闭嘴或者瞎接 —— 这就是
             // 「群里明明在聊，它就是接不上」的原因。
-            String history = mergeContext(historyOf(conv, context),
-                    pageTalkText(Config.sessionNameOf(conv)));
+            // 只用「消息流 + 数据库」两路。
+            // 界面那一路（pageTalkText）已经停用：会话页根本读不到气泡文字，
+            // 而它要遍历整棵树、每个 Flare 宿主一次跨进程调用 —— 主线程被拖住，
+            // 返回键的 down/up 被拆散，用户看到的就是「进群后点返回没反应」。
+            String history = mergeContext(historyOf(conv, context), dbTalk(conv));
             if (talkProbe < 3) {
                 talkProbe++;
                 Logs.add("大肥鱼上下文[" + (history.isEmpty() ? "空" : history.replace('\n', ' ')) + "]");
@@ -2850,10 +3640,21 @@ public final class GroupAutoReply {
                 Logs.add("大肥鱼群聊：没有上下文，不硬回");
                 return null;
             }
+            // 每轮随机换一种「形状」：同一套规则连着说十句，句式会越来越像模板，
+            // 一天下来就是同一种腔调在复读。这不是改人设，只是让长短和开头别固定。
+            String[] shapes = {
+                    "这句压短，十来个字就够",
+                    "这句正常长度，接住对方话里那个具体的词",
+                    "这句可以带你惯用的口头禅",
+                    "这句先应一声再给内容，两句都别长",
+                    "这句像被对方逗到，随口甩一句"
+            };
+            String shape = shapes[(int) (RANDOM.nextDouble() * shapes.length)];
             String user = (history.isEmpty() ? "" : "群里最近几句：\n" + history + "\n")
                     + (mentioned ? "「" + who + "」@ 你说：" : "「" + who + "」刚说：")
                     + (context == null ? "" : context)
-                    + "\n你以群友身份，用一句话接「" + who + "」这句：";
+                    + "\n" + shape + "。"
+                    + "\n你现在就接「" + who + "」这句：";
             // max_tokens 必须给足：这个模型是推理型，光思考就要 800+ token，
             // 以前只给 200，思考没结束就被截断，content 是空的 → 回落成「哈哈」「确实」。
             String reply = com.doudi.module.util.AiClient.chat(
@@ -3483,14 +4284,25 @@ public final class GroupAutoReply {
         return PENDING_CONVS.size();
     }
 
+    /** 调试通道用：把指定文字走一遍真实发送流程（不调 AI，只验发送链路）。 */
+    public static void sendForTest(final String text) {
+        MAIN.post(() -> {
+            int result = send(text);
+            Logs.add("大肥鱼发送：测试「" + text + "」结果=" + result);
+            if (result == SEND_OK) {
+                afterSent(currentPageConversation(), text);
+            }
+        });
+    }
+
     public static void testReply() {
         final String text = REPLIES[RANDOM.nextInt(REPLIES.length)];
         MAIN.post(() -> {
-            boolean sent = send(text);
-            if (sent) {
+            int testResult = send(text);
+            if (testResult == SEND_OK) {
                 afterSent(currentPageConversation(), text);
                 Logs.add("大肥鱼群聊：手动发送「" + text + "」成功");
-            } else if (sDeferred) {
+            } else if (testResult == SEND_DEFERRED) {
                 Logs.add("大肥鱼群聊：手动发送先展开了输入框，稍后自动发出");
             } else {
                 Logs.add("大肥鱼群聊：手动发送失败（不在聊天页或没找到输入框）");
@@ -4185,6 +4997,33 @@ public final class GroupAutoReply {
         }
     }
 
+    /**
+     * 在聊天页做一次「当前是哪个会话」的绑定（不碰任何 UI）。
+     *
+     * <p>这是大肥鱼能「精准发到对应群」的前提。旧版是会话页的桌宠顺手在做，
+     * 桌宠搬到消息页之后就没人干了 —— {@code pageConvId} 永远是空，
+     * 所有回复都被判成「当前页不是这个群」，全部挂起，表现就是
+     * 「识别了一堆内容却一条也发不出去」。
+     *
+     * <p><b>必须廉价</b>：只读 Activity 的 intent / 会话参数（反射一两个字段），
+     * 不扫标题、不挖 fragment、不加 View。会话页是整个 App 里视图树最大的一页，
+     * 在这里每几秒做一次全树遍历，返回键的 down/up 就会被拖到跟踪失效 ——
+     * 旧桌宠的 {@code probeChatActivity + OnGlobalLayout} 正是这么把返回键搞坏的。
+     * 名字不在这里学：消息到达时（rememberSession）和用户点开关时都会补。
+     */
+    public static void bindCurrentPage(android.app.Activity activity) {
+        if (activity == null) {
+            return;
+        }
+        try {
+            String id = conversationIdFromActivity(activity);
+            if (id != null && !id.isEmpty()) {
+                bindPageConversation(id);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
     /** 把当前页面绑到某个会话 id：之后「开关」和「记名字」都以它为准。 */
     public static void bindPageConversation(String id) {
         if (id == null || id.isEmpty()) {
@@ -4452,82 +5291,6 @@ public final class GroupAutoReply {
      * <p>点按钮那一刻再去取标题，容易受弹窗层级影响；在页面刚显示出聊天页时
      * 抓一次最可靠，群聊标题本身就带「(人数)」。
      */
-    private static String sTitleProbeKey;
-
-    public static void rememberTitleFromView(View decor) {
-        try {
-            if (decor == null) {
-                return;
-            }
-            int limit = decor.getResources().getDisplayMetrics().heightPixels / 7;
-            // 诊断：每次换页打一次「标题区里到底有哪些字、多大、在哪」，
-            // 用来确认群名到底有没有出现在视图树里。
-            String probe = probeTitleCandidates(decor, limit);
-            if (!probe.equals(sTitleProbeKey)) {
-                sTitleProbeKey = probe;
-                Logs.add("标题探测：" + probe);
-            }
-            // 挑标题的口径和 titleFromUi 统一（结构过滤 + 人数拼接），
-            // 两边各写一套迟早会分叉 —— 之前就是这里按「字号最大」挑，
-            // 把聊天正文当成群名记了下来。
-            String best = readTitle(decor, limit);
-            if (talkProbe < 3) {
-                talkProbe++;
-                String peek = pageTalkText();
-                Logs.add("大肥鱼页面上下文[" + (peek.isEmpty() ? "空" : peek.replace('\n', ' ')) + "]");
-                Activity top = topActivity();
-                if (top != null && top.getWindow() != null) {
-                    Logs.add("大肥鱼聊天页结构："
-                            + PageContextReader.describe(top.getWindow().getDecorView()));
-                }
-            }
-            if (best.length() >= 2 && !looksLikeSentence(bareName(best))) {
-                pageTitle = best;
-                // 把「标题 → 会话 id」记下来。
-                //
-                // 这里必须用 pageConvId（这个页面绑定的会话），不能用 lastConvId
-                // （最后一条消息来自哪个群）。用了 lastConvId 就会这样：
-                // 进一个没见过的群，刚收到别的群的推送 → 把别的群的 id
-                // 记成了这个群的名字。之后按标题认群，全部认到那个群头上，
-                // 回复自然串群 —— 而且这个错误是**写入缓存**的，重启也不会好。
-                //
-                // 延后 1.5 秒是因为进群会回放历史消息，绑定可能还没落定；
-                // 落定后再核对一次 id 没被换掉，才写。
-                //
-                // 再核对一次**标题**：群聊页顶部会飘过「等你群主」「xx 加入了群聊」
-                // 这类系统提示，字号还比群名大，抓标题时会被选中。
-                // 那种字只出现一两秒，1.5 秒后再读一次就没有了 —— 对不上就不写，
-                // 免得把一个群的名字记到另一个 id 上（之后就会认错群）。
-                final android.content.Context ctx = decor.getContext();
-                final String boundAt = pageConvId;
-                final String captured = best;
-                if (boundAt != null && !boundAt.isEmpty()) {
-                    MAIN.postDelayed(() -> {
-                        if (!boundAt.equals(pageConvId)) {
-                            return;
-                        }
-                        String fresh = titleFromUi(ctx);
-                        // 比较时把「(37)」这种人数后缀去掉：两次读到的
-                        // 可能一次带人数一次没带，一样是同一个群。
-                        String check = plausibleTitle(fresh) ? bareName(fresh) : "";
-                        if (!bareName(captured).equals(check)) {
-                            return;
-                        }
-                        // 缓存里只存群名本身，人数是页面上的临时信息，
-                        // 存进去之后拿它和白名单的 name: 比对会全部对不上。
-                        Config.rememberSession(boundAt, bareName(captured));
-                        // 「抓群号」落地：这个页面已经确认绑到 boundAt，
-                        // 标题也对上了，说明群名和群号是同一对。白名单里要是有
-                        // 这条「name:群名」，立刻升级成数字群号 ——
-                        // 之后来消息直接用 id 比对，不再依赖名字反查（那个经常是空的）。
-                        Config.rebindFatFishSession("name:" + bareName(captured), boundAt);
-                        Config.rebindFatFishSession("name:" + captured, boundAt);
-                    }, 1500L);
-                }
-            }
-        } catch (Throwable ignored) {
-        }
-    }
 
     /**
      * 当前前台的 Activity。
@@ -4588,6 +5351,41 @@ public final class GroupAutoReply {
      * 它就会对着别人的会话回话 —— 这是「回复对不上」的另一种来源。
      * 标题对不上就返回空，让消息流自己兜底。
      */
+    /**
+     * 从数据库取这个群最近几句，拼成「谁：说了什么」。
+     *
+     * <p>为什么需要它：抖音 41.5 的聊天页是 Flare 虚拟节点，View 树里没有气泡文字，
+     * {@code pageTalkText} 在会话页读出来永远是空的 —— 模型没有上下文就只能 SKIP，
+     * 表现就是「进群了但一句都不回」。{@code msg} 表里 content/created_time 都是齐的。
+     *
+     * <p>msg 只有 sender 的数字 id、没有昵称，所以统一记「群友」：
+     * 至少让模型知道有几个人在聊、最后一句说了什么。
+     */
+    private static String dbTalk(String conv) {
+        if (conv == null || conv.isEmpty()) {
+            return "";
+        }
+        java.util.List<String[]> rows = ImWcdb.recentMessages(conv, 6);
+        if (rows.isEmpty()) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder();
+        for (String[] r : rows) {
+            if (r == null || r.length < 2 || r[1] == null || r[1].isEmpty()) {
+                continue;
+            }
+            if (sb.length() > 0) {
+                sb.append('\n');
+            }
+            String text = r[1].replace('\n', ' ');
+            if (text.length() > 60) {
+                text = text.substring(0, 60);
+            }
+            sb.append("群友：").append(text);
+        }
+        return sb.toString();
+    }
+
     private static String pageTalkText(String expect) {
         if (expect != null && !expect.isEmpty()) {
             String title = pageTitle;
@@ -4599,7 +5397,30 @@ public final class GroupAutoReply {
         return pageTalkText();
     }
 
+    /**
+     * 屏幕上最近几条聊天文字的短缓存。
+     *
+     * <p>这是全模块最贵的一次读：{@link PageContextReader#recent} 要递归遍历整棵视图树，
+     * 把每个气泡里的昵称、正文都读出来。以前它对**每条消息**都跑一遍，十几个群一起
+     * 来消息时就是每秒十几次全树遍历 —— 主线程被占满，返回键的 down/up 跟踪随之失效。
+     *
+     * <p>300ms 内复用同一份结果：屏幕上不可能 300ms 就换一批消息，语义上没有损失。
+     */
+    private static volatile String sPageTextCache;
+    private static volatile long sPageTextCacheAt;
+
     private static String pageTalkText() {
+        long now = System.currentTimeMillis();
+        if (now - sPageTextCacheAt < 300L) {
+            return sPageTextCache == null ? "" : sPageTextCache;
+        }
+        String result = readPageTalkText();
+        sPageTextCache = result;
+        sPageTextCacheAt = now;
+        return result;
+    }
+
+    private static String readPageTalkText() {
         try {
             Activity activity = topActivity();
             if (activity == null || activity.getWindow() == null) {
@@ -4641,25 +5462,57 @@ public final class GroupAutoReply {
      * 3. 标题里带「(人数)」。
      */
     public static boolean currentIsGroupOnPage(android.content.Context context) {
-        if (lastConvType == 1) {
-            return false;
-        }
-        if (lastConvType >= 2) {
-            return true;
-        }
+        // 页面优先：聊天页底部有「群聊AI」、或标题带「(人数)」，就是群。
+        //
+        // 以前先看 lastConvType，而它是**最后一条消息**的类型 —— 群里偶尔来一条
+        // 私聊卡片、或者刚点进群还没收到消息，lastConvType 就是 1/0，
+        // 于是「会话大肥鱼」弹窗写着「已开启 · 只回这个私聊」，人就在群里。
+        boolean pageSaysGroup = false;
         if (context instanceof Activity) {
             try {
                 Activity activity = (Activity) context;
                 View decor = activity.getWindow() == null ? null
                         : activity.getWindow().getDecorView();
                 if (decor != null && hasText(decor, "群聊AI", 0)) {
-                    return true;
+                    pageSaysGroup = true;
                 }
             } catch (Throwable ignored) {
             }
         }
         String label = titleFromUi(context);
-        return label != null && label.matches(".*[(（]\\d+[)）].*");
+        if (label == null || label.trim().isEmpty()) {
+            label = pageTitle;
+        }
+        if (!pageSaysGroup && label != null && label.matches(".*[(（]\\d+[)）].*")) {
+            pageSaysGroup = true;
+        }
+        if (pageSaysGroup) {
+            return true;
+        }
+        if (lastConvType == 1) {
+            return false;
+        }
+        return lastConvType >= 2;
+    }
+
+    /**
+     * 页面稳定时把标题记下来（由桌宠在识别到聊天页时调用）。
+     *
+     * <p>点桌宠那一刻再去取标题，容易受弹窗层级影响；在页面刚显示出聊天页时
+     * 抓一次最可靠，群聊标题本身就带「(人数)」。
+     */
+    public static void rememberTitleFromView(View decor) {
+        try {
+            if (decor == null) {
+                return;
+            }
+            int limit = decor.getResources().getDisplayMetrics().heightPixels / 7;
+            String best = readTitle(decor, limit);
+            if (plausibleTitle(best)) {
+                pageTitle = best.trim();
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     private static boolean hasText(View view, String key, int depth) {
@@ -4823,49 +5676,6 @@ public final class GroupAutoReply {
             }
         }
         return false;
-    }
-
-    /** 把标题区（屏幕上方 1/7）的候选文本按字号从大到小拼成一行，供排查用。 */
-    private static String probeTitleCandidates(View decor, int limit) {
-        java.util.List<String> items = new java.util.ArrayList<>();
-        java.util.List<View> stack = new java.util.ArrayList<>();
-        stack.add(decor);
-        int visited = 0;
-        while (!stack.isEmpty() && visited < 800) {
-            View view = stack.remove(stack.size() - 1);
-            visited++;
-            if (view instanceof android.widget.TextView && view.isShown()) {
-                CharSequence cs = ((android.widget.TextView) view).getText();
-                String text = cs == null ? "" : cs.toString().trim();
-                if (text.length() >= 2 && text.length() <= 30) {
-                    int[] loc = new int[2];
-                    view.getLocationOnScreen(loc);
-                    if (loc[1] >= 0 && loc[1] < limit) {
-                        items.add((int) ((android.widget.TextView) view).getTextSize()
-                                + "sp@" + loc[1] + ":" + text);
-                    }
-                }
-            }
-            if (view instanceof android.view.ViewGroup) {
-                android.view.ViewGroup group = (android.view.ViewGroup) view;
-                for (int i = 0; i < group.getChildCount(); i++) {
-                    stack.add(group.getChildAt(i));
-                }
-            }
-        }
-        java.util.Collections.sort(items, (a, b) -> {
-            int sa = Integer.parseInt(a.substring(0, a.indexOf('s')));
-            int sb = Integer.parseInt(b.substring(0, b.indexOf('s')));
-            return sb - sa;
-        });
-        StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < items.size() && i < 6; i++) {
-            if (sb.length() > 0) {
-                sb.append(" / ");
-            }
-            sb.append(items.get(i));
-        }
-        return sb.length() == 0 ? "（标题区没有文字）" : sb.toString();
     }
 
     private static String readTitleBySize(View decor, int limit) {

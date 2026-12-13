@@ -92,7 +92,7 @@ public final class PanelCmd {
         HANDLER.postDelayed(new Runnable() {
             @Override
             public void run() {
-                Activity host = FatFishHook.currentActivity();
+                Activity host = ActivityTracker.current();
                 if (host == null || host.isFinishing()) {
                     if (attempt < MAX_ATTEMPTS) {
                         openWhenReady(attempt + 1);

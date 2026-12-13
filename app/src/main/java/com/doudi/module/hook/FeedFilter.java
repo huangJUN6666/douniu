@@ -58,6 +58,19 @@ public final class FeedFilter {
 
     private static final String TAG = "DouDi/FeedFilter";
 
+    /**
+     * 是否已经装过。
+     *
+     * <p>「短剧去广告」要复用这里的取数通道（snapshot / skipCurrent）做信息流兜底，
+     * 但用户可能只开了短剧、没开内容过滤 —— 那种情况下本类根本没装，
+     * 兜底轮询会一直拿到 null。有这个标记，那边就能提前判断而不是空转。
+     */
+    private static volatile boolean sInstalled;
+
+    public static boolean isInstalled() {
+        return sInstalled;
+    }
+
     /** 轮询间隔。500ms 是体感和开销的平衡点：再快会明显掉帧，再慢会看到半秒广告。 */
     private static final long SCAN_INTERVAL = 500L;
 
@@ -151,6 +164,7 @@ public final class FeedFilter {
         hookPanelLifecycle(module);
         hookPagerListeners(module);
         hookActivityResume(module);
+        sInstalled = true;
         if (panelClass == null && pagerClass == null) {
             Logs.add("内容过滤：未找到信息流容器，本版可能改了类名");
         } else {
@@ -459,13 +473,8 @@ public final class FeedFilter {
             try {
                 if (activity.isFinishing() || activity.isDestroyed()) {
                     instance = null;
-                    NoWmButton.remove();
                     return;
                 }
-                // 无水印按钮和信息流过滤是两回事：这里先同步一次，
-                // 否则用户只开了「无水印保存」、没开过滤时，下面那个
-                // enabled() 判断会让轮询自己停掉，按钮就永远挂不上。
-                NoWmButton.sync(activity);
                 if (!enabled()) {
                     // 三个开关全关，或者配置还没加载完。抖音刚启动时 SharedPreferences
                     // 可能尚未打开，这时不能立刻停轮询，否则用户进设置打开开关后也不生效。
@@ -480,7 +489,6 @@ public final class FeedFilter {
                     if (misses > MAX_MISSES) {
                         // 这个页面压根不是信息流，停掉，等下次 onResume 再来。
                         instance = null;
-                        NoWmButton.remove();
                         return;
                     }
                 }
@@ -558,11 +566,14 @@ public final class FeedFilter {
         public final String desc;
         public final String aid;
         public final boolean ad;
+        /** 是不是短剧内容。给「短剧去广告」判断用，普通过滤不看这个字段。 */
+        public final boolean drama;
 
-        Snapshot(String desc, String aid, boolean ad) {
+        Snapshot(String desc, String aid, boolean ad, boolean drama) {
             this.desc = desc;
             this.aid = aid;
             this.ad = ad;
+            this.drama = drama;
         }
     }
 
@@ -588,9 +599,41 @@ public final class FeedFilter {
             if (desc == null) {
                 desc = text(call(type, entry.aweme, "getDesc"));
             }
-            return new Snapshot(desc == null ? "" : desc, entry.aid, ad);
+            boolean drama = dramaOf(type, entry.aweme, desc);
+            return new Snapshot(desc == null ? "" : desc, entry.aid, ad, drama);
         } catch (Throwable t) {
             return null;
+        }
+    }
+
+    /**
+     * 这条是不是短剧内容。
+     *
+     * <p>短剧在作品模型里的字段名换过几次：seriesInfo / seriesAd / seriesAdInfo /
+     * dramaInfo 都出现过，所以按「字段存在且有值」逐个试，不押某一个 —— 押错一个
+     * 字段的表现就是功能在某版上完全不出手，日志里还看不出原因。
+     *
+     * <p>文案兜底要谨慎：「全集」「第N集」这类词普通作品也写，单独拿来判会把正常
+     * 视频划走。调用方只在「已经确认是广告」时才用这个结果（ad &amp;&amp; drama），
+     * 所以这里的宽松判定不会误伤普通内容。
+     */
+    private static boolean dramaOf(Class<?> type, Object aweme, String desc) {
+        try {
+            for (String name : new String[]{"seriesInfo", "seriesAd", "seriesAdInfo", "dramaInfo"}) {
+                if (hasField(type, name) && field(type, aweme, name) != null) {
+                    return true;
+                }
+            }
+            if (bool(field(type, aweme, "isSeries"))) {
+                return true;
+            }
+            if (desc == null || desc.isEmpty()) {
+                return false;
+            }
+            return desc.contains("短剧") || desc.contains("微短剧")
+                    || desc.contains("大结局") || desc.contains("全集合集");
+        } catch (Throwable t) {
+            return false;
         }
     }
 

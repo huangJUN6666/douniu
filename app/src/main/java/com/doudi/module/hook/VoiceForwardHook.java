@@ -141,6 +141,7 @@ public final class VoiceForwardHook {
         // 评论区扫描已停止：Cachalot 的数据结构挖不到，播放器也 hook 不到，
         // 而它每次列表布局都要做一次全树遍历，留着只会拖慢宿主。
         hookResume(module);
+        hookLongPress(module);
         hookMediaPlayer(module, classLoader);
         hookTtEngine(module, classLoader);
         hookCommentAudio(module, classLoader);
@@ -721,6 +722,10 @@ public final class VoiceForwardHook {
         }
     }
 
+    /** 上一次预取的时间与页面，用来给 onResume 反复触发的遍历做个下限。 */
+    private static volatile Activity lastPrefetchActivity;
+    private static volatile long lastPrefetchAt;
+
     private static void collectRecyclers(View view, java.util.List<View> out, int depth) {
         if (depth > 24 || view == null) {
             return;
@@ -894,7 +899,8 @@ public final class VoiceForwardHook {
                         return result;
                     }
                     // 跳过我们自己注入的那个按钮，否则永远只录到自己。
-                    if ("doudi_own".equals(((View) self).getTag())) {
+                    Object tag = ((View) self).getTag();
+                    if (TAG_OWN_VOICE.equals(tag) || TAG_OWN_STICKER.equals(tag)) {
                         return result;
                     }
                     if (probeLogged > 4) {
@@ -1354,6 +1360,19 @@ public final class VoiceForwardHook {
             if (activity == null) {
                 return;
             }
+            // 开关关着就别扫 —— 这个方法要遍历整棵视图树，跑在调用方的线程上。
+            // 以前没有这道闸，只要模块装着，每个页面进来都会白走一遍。
+            if (!com.doudi.module.Config.voiceSave()) {
+                return;
+            }
+            // 同一个页面 10 秒内只扫一次：Activity 的 onResume 会因为弹窗、切回前台
+            // 反复触发，每次都整树遍历实在没必要。
+            long now = System.currentTimeMillis();
+            if (activity == lastPrefetchActivity && now - lastPrefetchAt < 10000L) {
+                return;
+            }
+            lastPrefetchActivity = activity;
+            lastPrefetchAt = now;
             View decor = activity.getWindow().getDecorView();
             java.util.List<View> recyclers = new java.util.ArrayList<>();
             collectRecyclers(decor, recyclers, 0);
@@ -2338,6 +2357,37 @@ public final class VoiceForwardHook {
         }
     }
 
+    /**
+     * 清掉「输入法以为自己在显示」的残留状态。
+     *
+     * <p>这是「返回键点了没反应」的根因：输入法窗口还挂着上一页的 token
+     * （系统里 mIsInputViewShown=true、mServedView 指向已经关掉的页面），
+     * 于是每一次返回键都被它先拦下来「收自己」，页面一点反应都没有 ——
+     * 实测把输入法进程杀掉，同一个返回操作立刻恢复正常。
+     *
+     * <p>这里只在「当前页面没有输入框持有焦点」时才收，聊天页正常打字不受影响。
+     * 一次收不掉也没关系，下次 onResume 还会再来一次。
+     */
+    private static void clearStaleIme(Activity activity, View decor) {
+        try {
+            if (activity == null || decor == null || decor.getWindowToken() == null) {
+                return;
+            }
+            View focused = activity.getCurrentFocus();
+            if (focused instanceof android.widget.EditText) {
+                return;     // 用户正在打字，别动
+            }
+            android.view.inputmethod.InputMethodManager imm =
+                    (android.view.inputmethod.InputMethodManager) activity.getSystemService(
+                            android.content.Context.INPUT_METHOD_SERVICE);
+            if (imm == null || !imm.isActive()) {
+                return;
+            }
+            imm.hideSoftInputFromWindow(decor.getWindowToken(), 0);
+        } catch (Throwable ignored) {
+        }
+    }
+
     private static void hookResume(XposedModule module) {
         try {
             Method m = Instrumentation.class.getDeclaredMethod(
@@ -2350,11 +2400,15 @@ public final class VoiceForwardHook {
                     if (arg instanceof Activity) {
                         Activity activity = (Activity) arg;
                         View decor = activity.getWindow().getDecorView();
+                        clearStaleIme(activity, decor);
                         // 进会话页就把屏幕上能看到的语音先缓存下来。
                         // 这是解决"链接过期"的根本办法：链接新鲜时抓，
                         // 之后保存直接读本地，不再依赖会过期的 URL。
-                        decor.postDelayed(() -> prefetchVoices(activity), 800);
-                        decor.postDelayed(() -> prefetchVoices(activity), 2500);
+                        //
+                        // 只排一次：以前 800ms / 2500ms 各排一次，等于每进一个页面
+                        // 就把整棵视图树走两遍。这个方法跑在主线程上，页面一多就是
+                        // 明显的卡顿 —— 用户看到的现象是「点了没反应」（返回键滞后再响应）。
+                        decor.postDelayed(() -> prefetchVoices(activity), 900);
                     }
                 } catch (Throwable ignored) {
                 }
@@ -2372,36 +2426,382 @@ public final class VoiceForwardHook {
             return;
         }
         String text = collectText(content, 0, new StringBuilder());
-        if (!text.contains("转文字")) {
+        if (!looksLikeMessageMenu(text)) {
             return;
         }
-        Object arg0 = null;
-        try {
-            if (!chain.getArgs().isEmpty()) {
-                arg0 = chain.getArg(0);
-            }
-        } catch (Throwable ignored) {
-        }
-        if (!(arg0 instanceof View)) {
-            return;
-        }
-        Object message = messageFromView((View) arg0);
+        // 取长按的那条消息。
+        //
+        // 以前只看 chain.getArg(0) 是不是 View —— 只有当弹窗用
+        // showAsDropDown(View anchor, …) 弹出来时才成立。41.5 的菜单走的是
+        // showAtLocation(IBinder token, …) 这个重载，arg0 是 Binder，
+        // 于是代码在这里静默 return：菜单认出来了、日志里有「菜单候选」，
+        // 但既没有「已插入」也没有任何报错 —— 正是现在的现象。
+        View anchorView = firstViewArg(chain);
+        Object message = anchorView == null ? null : messageFromView(anchorView);
         if (message == null) {
-            Logs.add("语音转发：识别到语音菜单，但没取到 Message");
+            // 拿不到锚点（showAtLocation(IBinder…)）或锚点取不到消息时，退一步找「刚被长按的那一个」。
+            message = messageFromPressed(content);
+            if (message != null) {
+                Logs.add("语音保存：锚点取不到，改用长按捕获的气泡取到消息");
+            }
+        }
+        if (message == null) {
+            // 41.5 的长按菜单是 showAtLocation(IBinder token, …) 弹出的：参数里没有 View，
+            // 长按也不走 View#performLongClick（实测「长按=无」）。最后一条路是按菜单位置反推：
+            // 菜单永远紧贴在被长按的那条消息旁边。
+            message = messageFromMenuGeometry(popup);
+            if (message != null) {
+                Logs.add("语音保存：按菜单位置反推到消息");
+            }
+        }
+        if (message == null) {
+            // 菜单刚 show 出来时 contentView 还没上屏（getLocationOnScreen 返回 0），
+            // 位置反推这时必然失败，等一帧再看。菜单这时是活的，往里面插项完全来得及。
+            final android.widget.PopupWindow target = popup;
+            content.postDelayed(() -> retryByGeometry(target), 90L);
+            return;
+        }
+        // 三分支，别再用「是不是表情」这种窄判据：
+        //   语音（msgType=17 / content 带 audio）→ 存音频；
+        //   带图片地址的消息（表情包、图片、贴纸）→ 存图片；
+        //   纯文字 / 其它 → 菜单保持原样，一项都不插。
+        // 之前只认 aweType=507，图片消息被判进语音分支，菜单里冒出语音的「保存」——
+        // 点下去自然按音频去解析，这就是「图片却保存成语音」的 bug。
+        boolean voice = isVoiceMessage(message);
+        boolean image = !voice && hasSaveableImage(message);
+        if (!voice && !image) {
             return;
         }
         if (probeCount++ < 3) {
-            Logs.add("语音转发：捕获 " + describe(message));
+            Logs.add((image ? "表情保存：捕获 " : "语音保存：捕获 ") + describe(message));
         }
-        boolean injected = injectItem(popup, message, (View) arg0);
+        View anchorForChip = anchorView != null ? anchorView : content;
+        if (image) {
+            // 表情 / 图片没有可用的浮动兜底按钮（现有 chip 是语音转发专用的），
+            // 插不进菜单就静默放弃，绝不弹多余东西打扰用户。
+            injectStickerItem(popup, message, anchorForChip);
+            return;
+        }
+        boolean injected = injectItem(popup, message, anchorForChip);
         if (!injected) {
             // 插进原生菜单失败时，退回浮动按钮，保证功能可用。
-            showActionChip((View) arg0, message);
+            showActionChip(anchorForChip, message);
+        }
+    }
+
+    /** 从拦截参数里挑第一个 View：不同 show 重载的锚点位置不一样。 */
+    private static View firstViewArg(XposedInterface.Chain chain) {        try {
+            java.util.List<Object> args = chain.getArgs();
+            for (int i = 0; i < args.size(); i++) {
+                Object arg = args.get(i);
+                if (arg instanceof View) {
+                    return (View) arg;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    /** 诊断用：把 showAtLocation / showAsDropDown 的实参类型打出来。 */
+    private static String argTypes(XposedInterface.Chain chain) {
+        StringBuilder out = new StringBuilder();
+        try {
+            java.util.List<Object> args = chain.getArgs();
+            for (Object arg : args) {
+                out.append(arg == null ? "null" : arg.getClass().getSimpleName()).append(' ');
+            }
+        } catch (Throwable ignored) {
+        }
+        return out.toString().trim();
+    }
+
+    /** 菜单上屏之后再做一次位置反推，成功了就注入。 */
+    private static void retryByGeometry(android.widget.PopupWindow popup) {
+        try {
+            if (popup == null || !popup.isShowing()) {
+                return;
+            }
+            View content = popup.getContentView();
+            if (content == null || content.findViewWithTag(TAG_OWN_VOICE) != null
+                    || content.findViewWithTag(TAG_OWN_STICKER) != null) {
+                return;   // 菜单已经关了，或已经插过
+            }
+            Object message = messageFromMenuGeometry(popup);
+            if (message == null) {
+                Logs.add("语音保存：菜单上屏后仍没反推到消息");
+                return;
+            }
+            Logs.add("语音保存：按菜单位置反推到消息");
+            boolean voice = isVoiceMessage(message);
+            boolean image = !voice && hasSaveableImage(message);
+            if (!voice && !image) {
+                return;
+            }
+            if (probeCount++ < 3) {
+                Logs.add((image ? "表情保存：捕获 " : "语音保存：捕获 ") + describe(message));
+            }
+            if (image) {
+                injectStickerItem(popup, message, content);
+                return;
+            }
+            if (!injectItem(popup, message, content)) {
+                showActionChip(content, message);
+            }
+        } catch (Throwable ignored) {
         }
     }
 
     /**
-     * 把「转发」插进抖音自己的长按菜单，位置紧挨在「装扮商城」左边。
+     * 按菜单位置反推被长按的那一行。
+     *
+     * <p>41.5 的长按菜单由 {@code showAtLocation(IBinder token, int gravity, int x, int y)} 弹出：
+     * 实参是 {@code [ColorW Integer Integer Integer]}，里面没有 View；
+     * 长按也不经过 {@code View#performLongClick}（诊断日志「长按=无」）。
+     * 既然两条锚点路都断了，就用几何关系：菜单永远紧贴目标气泡，
+     * 取「离菜单上/下边缘最近的那一行」，再走通用的取消息逻辑。
+     */
+    private static Object messageFromMenuGeometry(android.widget.PopupWindow popup) {
+        try {
+            View content = popup.getContentView();
+            if (content == null) {
+                return null;
+            }
+            Activity activity = activityOf(content);
+            if (activity == null || activity.getWindow() == null) {
+                return null;
+            }
+            View decor = activity.getWindow().peekDecorView();
+            if (decor == null) {
+                return null;
+            }
+            int[] loc = new int[2];
+            content.getLocationOnScreen(loc);
+            int menuTop = loc[1];
+            int menuBottom = menuTop + content.getHeight();
+            if (menuBottom <= 0 || menuTop < 0) {
+                return null;   // 还没上屏，位置拿不到
+            }
+            // 收集所有候选行，按「离菜单多远」排序后**逐个**试。
+            //
+            // 只取最近的那一个会踩空：图片消息的菜单覆盖在气泡上，
+            // 紧贴菜单的往往是时间分隔行 / 系统提示行，它们没有消息对象，
+            // 于是整条链就断了 —— 日志正是「命中=ConstraintLayout 间距=0」却取不到消息。
+            List<View> rows = new ArrayList<>();
+            List<Integer> gaps = new ArrayList<>();
+            for (View recycler : findRecyclers(decor, new ArrayList<>(), 0)) {
+                if (!(recycler instanceof ViewGroup)) {
+                    continue;
+                }
+                ViewGroup group = (ViewGroup) recycler;
+                for (int i = 0; i < group.getChildCount(); i++) {
+                    View row = group.getChildAt(i);
+                    if (row == null || !row.isShown() || row.getHeight() <= 0) {
+                        continue;
+                    }
+                    int[] rowLoc = new int[2];
+                    row.getLocationOnScreen(rowLoc);
+                    int top = rowLoc[1];
+                    int bottom = top + row.getHeight();
+                    int gap;
+                    if (bottom <= menuTop) {
+                        gap = menuTop - bottom;              // 行在菜单上方
+                    } else if (top >= menuBottom) {
+                        gap = top - menuBottom;              // 行在菜单下方
+                    } else {
+                        gap = 0;                             // 菜单压在行上
+                    }
+                    rows.add(row);
+                    gaps.add(gap);
+                }
+            }
+            if (rows.isEmpty()) {
+                Logs.trace("语音保存：菜单几何 没找到任何候选行");
+                return null;
+            }
+            final List<Integer> gapList = gaps;
+            Integer[] order = new Integer[rows.size()];
+            for (int i = 0; i < order.length; i++) {
+                order[i] = i;
+            }
+            // 稳定排序：间距小的先试，同间距保持列表顺序。
+            java.util.Arrays.sort(order, (a, b) -> Integer.compare(gapList.get(a), gapList.get(b)));
+            int tried = 0;
+            for (int idx : order) {
+                if (tried++ >= 12) {
+                    break;
+                }
+                View row = rows.get(idx);
+                Object message = messageFromView(row);
+                if (message == null && row.getParent() instanceof View) {
+                    // 行本身是包装层时，父层才是真正的列表项。
+                    message = messageFromView((View) row.getParent());
+                }
+                if (message != null) {
+                    Logs.trace("语音保存：菜单几何 命中=" + row.getClass().getSimpleName()
+                            + " 间距=" + gapList.get(idx) + " 第" + tried + "个候选");
+                    return message;
+                }
+            }
+            Logs.trace("语音保存：菜单几何 候选=" + rows.size()
+                    + " 个全部取不到消息（最近间距=" + gapList.get(order[0]) + "）");
+            return null;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    /** 屏幕上所有 RecyclerView（最多 8 个），用于按坐标反推行。 */
+    private static List<View> findRecyclers(View view, List<View> out, int depth) {
+        if (view == null || depth > 24 || out.size() > 8) {
+            return out;
+        }
+        if (view.getClass().getName().contains("RecyclerView")) {
+            out.add(view);
+        }
+        if (view instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) view;
+            for (int i = 0; i < group.getChildCount(); i++) {
+                findRecyclers(group.getChildAt(i), out, depth + 1);
+            }
+        }
+        return out;
+    }
+
+    /** 屏幕上处于按下态的那个 View（长按菜单弹出时就是被长按的那条消息气泡）。 */
+    private static Object messageFromPressed(View content) {
+        // ① 最可靠的一条：长按那一刻被按住的 View 是我们自己记下来的（见 hookLongPress）。
+        //    菜单走 showAtLocation(IBinder, …) 时拦截参数里根本没有锚点 View，
+        //    而 Flare 行是 canvas 自绘、isPressed() 也不成立 —— 两条老路都拿不到，
+        //    现象就是「锚点=无」，保存按钮一直不出现。
+        View pressed = sLongPressed;
+        if (pressed != null
+                && android.os.SystemClock.uptimeMillis() - sLongPressedAt < 4000L) {
+            Object message = messageFromView(pressed);
+            if (message != null) {
+                return message;
+            }
+        }
+        try {
+            Activity activity = activityOf(content);
+            if (activity == null) {
+                return null;
+            }
+            View decor = activity.getWindow() == null
+                    ? null : activity.getWindow().peekDecorView();
+            pressed = findPressed(decor, 0);
+            if (pressed != null) {
+                Object message = messageFromView(pressed);
+                if (message != null) {
+                    return message;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    /** 最近一次长按的 View：{@code performLongClick} 的 this 就是被长按的那一行。 */
+    private static volatile View sLongPressed;
+    private static volatile long sLongPressedAt;
+
+    /**
+     * 记下「长按的是哪个 View」。
+     *
+     * <p>为什么不从弹窗参数里取：41.5 的长按菜单用 {@code showAtLocation(IBinder token, …)}
+     * 弹出，arg0 是 Binder，拿不到气泡；而 Flare 自绘行 {@code isPressed()} 也永远 false。
+     * 长按本身只会经过 {@code View.performLongClick()}，这里拦一次就等于拿到准确锚点。
+     */
+    private static void hookLongPress(XposedModule module) {
+        int hooked = 0;
+        for (Method m : View.class.getDeclaredMethods()) {
+            if (!m.getName().equals("performLongClick")) {
+                continue;
+            }
+            try {
+                m.setAccessible(true);
+                module.hook(m).intercept((XposedInterface.Chain chain) -> {
+                    try {
+                        Object self = chain.getThisObject();
+                        if (self instanceof View) {
+                            sLongPressed = (View) self;
+                            sLongPressedAt = android.os.SystemClock.uptimeMillis();
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                    return chain.proceed();
+                });
+                hooked++;
+            } catch (Throwable ignored) {
+            }
+        }
+        Logs.add("语音保存：长按锚点已挂接 " + hooked + " 个重载");
+    }
+
+    private static View findPressed(View view, int depth) {
+        if (view == null || depth > 30) {
+            return null;
+        }
+        if (view.isPressed()) {
+            return view;
+        }
+        if (view instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) view;
+            for (int i = 0; i < group.getChildCount(); i++) {
+                View hit = findPressed(group.getChildAt(i), depth + 1);
+                if (hit != null) {
+                    return hit;
+                }
+            }
+        }
+        return null;
+    }
+
+    /**
+     * 判断一个 PopupWindow 是不是「长按消息」的菜单。
+     *
+     * <p>以前这里写死 {@code text.contains("转文字")}。41.5 之后这条不成立了：
+     * 长按语音的菜单里可能没有「转文字」（被折叠进二级菜单），于是一次都不会命中，
+     * 表现就是「开了语音保存，长按却没有保存键」。日志里连一条「捕获」都没有，
+     * 就是被这个条件卡掉的。
+     *
+     * <p>现在改成按「菜单词命中数」判断：命中 2 个以上就当菜单。
+     * 宁可多认几个弹窗（后面还有取 Message 那道校验），也不能因为文案改了就整个失效。
+     */
+    private static final String[] MENU_WORDS = {
+            "转文字", "撤回", "多选", "盖楼", "举报", "删除",
+            "复制", "收藏", "装扮商城", "转发", "回复", "保存",
+    };
+
+    private static boolean looksLikeMessageMenu(String text) {
+        if (text == null || text.isEmpty()) {
+            return false;
+        }
+        int hits = 0;
+        StringBuilder seen = null;
+        for (String word : MENU_WORDS) {
+            if (text.contains(word)) {
+                hits++;
+                if (seen == null) {
+                    seen = new StringBuilder();
+                }
+                seen.append(word).append(' ');
+            }
+        }
+        if (hits >= 2) {
+            if (menuLogCount++ < 5) {
+                Logs.add("语音保存：菜单候选 " + hits + " 词 [" + seen.toString().trim() + "]");
+            }
+            return true;
+        }
+        return false;
+    }
+
+    /** 「菜单候选」这行只记前 5 次，避免长按频繁时刷屏。 */
+    private static int menuLogCount;
+
+    /**
+     * 把「保存」插进抖音自己的长按菜单，位置紧挨在「装扮商城」左边。
      *
      * 为什么定位「装扮商城」而不是「多选」：
      * 菜单是两行 —— 第一行 6 个（回复/转文字/盖楼/多选/撤回/删除），
@@ -2411,11 +2811,30 @@ public final class VoiceForwardHook {
      * 做法是拿到「装扮商城」这个项的父容器（= 整个第二行），
      * 在它所在的下标处插入我们自己的项，这样天然就排在它左边。
      */
+    /** 语音「保存」项的判重 tag。 */
+    private static final String TAG_OWN_VOICE = "doudi_own";
+    /** 表情「保存表情」项的判重 tag：两个开关同时开时互不影响。 */
+    private static final String TAG_OWN_STICKER = "doudi_own_sticker";
+
     private static boolean injectItem(android.widget.PopupWindow popup, Object message, View anchor) {
         // 开关关闭时直接不插，菜单保持原样。
         if (!com.doudi.module.Config.voiceSave()) {
             return false;
         }
+        return injectMenuEntry(popup, message, TAG_OWN_VOICE, "保存", false);
+    }
+
+    /** 表情包保存：同一套注入逻辑，只换文案、图标和点击行为。 */
+    private static boolean injectStickerItem(android.widget.PopupWindow popup, Object message,
+                                             View anchor) {
+        if (!com.doudi.module.Config.stickerSave()) {
+            return false;
+        }
+        return injectMenuEntry(popup, message, TAG_OWN_STICKER, "保存表情", true);
+    }
+
+    private static boolean injectMenuEntry(android.widget.PopupWindow popup, Object message,
+                                           String tag, String label, boolean sticker) {
         View content = popup.getContentView();
         if (content == null) {
             return false;
@@ -2423,7 +2842,7 @@ public final class VoiceForwardHook {
         // 判重必须靠自己打的 tag，不能靠找「转发」两个字：
         // 早期版本找的是"转发"，而插进去的按钮写的是"保存"，这个条件永远不成立，
         // 结果是每长按一次就多插一个「保存」，同一个菜单越点越长。
-        if (content.findViewWithTag("doudi_own") != null) {
+        if (content.findViewWithTag(tag) != null) {
             return true;   // 已经插过
         }
         // 这里必须区分两个角色，否则会插错行：
@@ -2431,15 +2850,23 @@ public final class VoiceForwardHook {
         //   anchor = 「装扮商城」—— 只用来定位（我们要插在它右边）
         // 之前把「回复」同时当定位点，结果插到了第一行「回复」右边。
         TextView style = findText(content, "回复", 0);
+        // 定位点按「最不可能被改版删掉」的顺序退：装扮商城 → 举报 → 撤回 → 多选 → 回复。
+        // 41.5 上第二行只剩「举报」的情况已经出现过，只认「装扮商城」会直接插不进去。
         TextView anchorLabel = findText(content, "装扮商城", 0);
         if (anchorLabel == null) {
             anchorLabel = findText(content, "举报", 0);
         }
         if (anchorLabel == null) {
+            anchorLabel = findText(content, "撤回", 0);
+        }
+        if (anchorLabel == null) {
+            anchorLabel = findText(content, "多选", 0);
+        }
+        if (anchorLabel == null) {
             anchorLabel = style;
         }
         if (anchorLabel == null) {
-            Logs.add("语音转发：菜单里找不到定位点");
+            Logs.add("语音保存：菜单里找不到定位点");
             return false;
         }
         TextView locator = anchorLabel;
@@ -2462,7 +2889,7 @@ public final class VoiceForwardHook {
             // 实测宽度只有 66（原生 143），还整体高了 29px，怎么调都对不齐。
             android.widget.Button item = new android.widget.Button(ctx);
             item.setAllCaps(false);
-            item.setText("保存");
+            item.setText(label);
             item.setTextSize(TypedValue.COMPLEX_UNIT_PX, locator.getTextSize());
             item.setTextColor(locator.getCurrentTextColor());
             item.setTypeface(locator.getTypeface());
@@ -2517,16 +2944,19 @@ public final class VoiceForwardHook {
                 }
                 // 保存用「下载」图标，不再镜像那个转发箭头。
                 // 自绘而不是找系统图标：系统图标大小和线条粗细都和这里对不上。
-                Drawable save = new SaveIconDrawable(locator.getCurrentTextColor());
+                // 语音用「下载」图标，表情用「图片」图标，一眼能分清存的是什么。
+                Drawable save = sticker
+                        ? new StickerIconDrawable(locator.getCurrentTextColor())
+                        : new SaveIconDrawable(locator.getCurrentTextColor());
                 save.setBounds(0, 0, w, h);
                 item.setCompoundDrawables(null, save, null, null);
-                Logs.add("语音转发：保存图标 " + w + "x" + h);
+                Logs.add((sticker ? "表情保存：" : "语音转发：") + "图标 " + w + "x" + h);
             } else {
-                Logs.add("语音转发：原生项没有取到图标，只显示文字");
+                Logs.add((sticker ? "表情保存：" : "语音转发：") + "原生项没有取到图标，只显示文字");
             }
 
             View.OnClickListener click = v -> {
-                String voiceContent = readString(message, "getContent");
+                String raw = readString(message, "getContent");
                 try {
                     popup.dismiss();
                 } catch (Throwable ignored) {
@@ -2536,11 +2966,17 @@ public final class VoiceForwardHook {
                     Toast.makeText(ctx, "拿不到当前页面", Toast.LENGTH_SHORT).show();
                     return;
                 }
-                // 抖音没有语音转发能力（转发管线里没有 audio 分片），
-                // 所以这里做"保存到本地"：音频能带走，随时能再发。
-                saveVoice(act, voiceContent);
+                if (sticker) {
+                    // 表情包存成图片文件（保留原始的 gif / webp 动图），
+                    // 落 Pictures/DouDi，相册里能直接找到再发出去。
+                    saveSticker(act, raw);
+                } else {
+                    // 抖音没有语音转发能力（转发管线里没有 audio 分片），
+                    // 所以这里做"保存到本地"：音频能带走，随时能再发。
+                    saveVoice(act, raw);
+                }
             };
-            item.setTag("doudi_own");
+            item.setTag(tag);
             item.setOnClickListener(click);
 
             // 直接插进原生菜单的第二行（紧挨「装扮商城」右边）。
@@ -2559,7 +2995,7 @@ public final class VoiceForwardHook {
                 try {
                     // 判重做在延迟回调里再做一次：真正的 addView 发生在 60ms 后，
                     // 这中间弹窗若被 show 两次，两次都能通过上面的检查，各插一个。
-                    if (rowF.findViewWithTag("doudi_own") != null) {
+                    if (rowF.findViewWithTag(tag) != null) {
                         return;
                     }
                     // itemRoot 是「外层单元格」(150x180)，里面的按钮才是 143x121。
@@ -2570,13 +3006,13 @@ public final class VoiceForwardHook {
                     int btnW = locatorF.getWidth();
                     int btnH = locatorF.getHeight();
                     if (cellW <= 0 || cellH <= 0) {
-                        Logs.add("语音转发：布局未就绪，跳过本次插入");
+                        Logs.add((sticker ? "表情保存：" : "语音转发：") + "布局未就绪，跳过本次插入");
                         return;
                     }
                     int insertAt = indexF < 0 ? rowF.getChildCount() : indexF + 1;
                     ViewGroup.LayoutParams lp = paramsFor(rowF, itemRootF);
                     if (lp == null || lp.getClass() == ViewGroup.LayoutParams.class) {
-                        Logs.add("语音转发：容器没能生成专属参数，放弃插入");
+                        Logs.add((sticker ? "表情保存：" : "语音转发：") + "容器没能生成专属参数，放弃插入");
                         return;
                     }
                     lp.width = cellW;
@@ -2590,15 +3026,17 @@ public final class VoiceForwardHook {
                     cell.addView(item, blp);
 
                     rowF.addView(cell, insertAt);
-                    Logs.add("语音转发：已插入 单元格=" + cellW + "x" + cellH
-                            + " 按钮=" + btnW + "x" + btnH);
+                    Logs.add((sticker ? "表情保存：" : "语音转发：") + "已插入 单元格="
+                            + cellW + "x" + cellH + " 按钮=" + btnW + "x" + btnH);
                 } catch (Throwable t) {
-                    Logs.error("语音转发：插入失败 " + t.getClass().getSimpleName());
+                    Logs.error((sticker ? "表情保存：" : "语音转发：") + "插入失败 "
+                            + t.getClass().getSimpleName());
                 }
             }, 60);
             return true;
         } catch (Throwable t) {
-            Logs.error("语音转发：插入菜单失败 " + t.getClass().getSimpleName());
+            Logs.error((sticker ? "表情保存：" : "语音转发：") + "插入菜单失败 "
+                    + t.getClass().getSimpleName());
             return false;
         }
     }
@@ -3353,6 +3791,389 @@ public final class VoiceForwardHook {
         }, "doudi-save-voice").start();
     }
 
+    // ==================== 会话表情包保存 ====================
+
+    /**
+     * 这条消息是不是语音。
+     *
+     * <p>实测语音消息 {@code getMsgType()==17}，content 里带着
+     * {@code douyin-user-audio-file/...}。两个判据任一命中就算语音 ——
+     * 只看 content 的 "audio" 字样不够，有的版本 content 被裁剪过。
+     */
+    private static boolean isVoiceMessage(Object message) {
+        if (readInt(message, "getMsgType") == 17) {
+            return true;
+        }
+        String content = readString(message, "getContent");
+        return content != null && (content.contains("douyin-user-audio")
+                || content.contains("\"audio\""));
+    }
+
+    /**
+     * 这条消息里有没有可以存下来的图片（表情包 / 贴纸 / 普通图片）。
+     *
+     * <p>为什么不能只认 {@code aweType=507}：抖音的表情、表情包、图片
+     * 是三套完全不同的 content 结构，507 只覆盖其中一部分；
+     * 图片消息被漏掉后会掉进语音分支 —— 用户看到的就是「明明是图片，
+     * 点保存却按语音处理」。这里先按「图片/表情类型或图片专用字段」确认身份，
+     * 再确认真的能挖出图片地址，两个条件都成立才给入口。
+     */
+    private static boolean hasSaveableImage(Object message) {
+        String content = readString(message, "getContent");
+        if (content == null || content.length() < 12) {
+            return false;
+        }
+        int type = readInt(message, "getMsgType");
+        boolean imageType = type == 5 || type == 7 || type == 507;
+        try {
+            org.json.JSONObject root = new org.json.JSONObject(content);
+            if (root.optLong("aweType", 0L) == 507L
+                    || root.has("sticker_type") || root.has("sticker_id")
+                    || root.has("emoji_type") || root.has("static_url_list")
+                    || root.has("url_list")) {
+                imageType = true;
+            }
+        } catch (Throwable ignored) {
+            // 解析不了就只靠类型判据，下面还会再确认有没有图片地址。
+        }
+        // 字段名兜底：版本升级后结构可能变，只要出现表情相关关键字就认。
+        if (!imageType && (content.contains("\"sticker") || content.contains("\"emoji"))) {
+            imageType = true;
+        }
+        return imageType && !stickerUrls(content).isEmpty();
+    }
+
+    /**
+     * 把表情存成图片：保留原始格式（gif / webp 动图不转码，转了就不动了），
+     * 落 {@code Pictures/DouDi}，走 MediaStore 让相册立即可见、能直接再发出去。
+     */
+    private static void saveSticker(Activity activity, String content) {
+        List<String> urls = stickerUrls(content);
+        if (urls.isEmpty()) {
+            toastOn(activity, "这条表情取不到图片地址（内置小表情无法保存）");
+            String raw = content == null ? "null" : content;
+            Logs.add("表情保存：没有可用地址 len=" + raw.length()
+                    + " content=" + (raw.length() > 300 ? raw.substring(0, 300) + "…" : raw));
+            return;
+        }
+        Logs.add("表情保存：候选 " + urls.size() + " 个，首个="
+                + (urls.get(0).length() > 180 ? urls.get(0).substring(0, 180) + "…" : urls.get(0)));
+        toastOn(activity, "正在保存表情…");
+        new Thread(() -> {
+            byte[] data = null;
+            String hitUrl = null;
+            int lastCode = -1;
+            for (String url : urls) {
+                try {
+                    java.net.HttpURLConnection conn =
+                            (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
+                    conn.setConnectTimeout(15000);
+                    conn.setReadTimeout(20000);
+                    conn.setRequestProperty("User-Agent",
+                            "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36");
+                    conn.setRequestProperty("Referer", "https://www.douyin.com/");
+                    conn.setInstanceFollowRedirects(true);
+                    int code = conn.getResponseCode();
+                    lastCode = code;
+                    if (code != 200) {
+                        continue;
+                    }
+                    java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+                    java.io.InputStream in = conn.getInputStream();
+                    byte[] buf = new byte[8192];
+                    int n;
+                    while ((n = in.read(buf)) > 0) {
+                        bos.write(buf, 0, n);
+                        if (bos.size() > 16 * 1024 * 1024) {
+                            break;
+                        }
+                    }
+                    in.close();
+                    data = bos.toByteArray();
+                    if (data.length > 100) {
+                        hitUrl = url;
+                        break;
+                    }
+                } catch (Throwable t) {
+                    Logs.error("表情保存：下载异常 " + t.getClass().getSimpleName());
+                }
+            }
+            if (data == null || data.length < 100) {
+                final int code = lastCode;
+                activity.runOnUiThread(() -> {
+                    toastOn(activity, code == 403
+                            ? "这条表情的链接已过期（新发的表情可以正常保存）"
+                            : "表情下载失败（HTTP " + code + "）");
+                    Logs.add("表情保存：失败 HTTP=" + code);
+                });
+                return;
+            }
+            final String ext = sniffImageExt(data, hitUrl);
+            final String name = "表情_"
+                    + new java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US)
+                    .format(new java.util.Date()) + "." + ext;
+            final byte[] bytes = data;
+            final String path = writeImage(activity, name, bytes, ext);
+            final int size = bytes.length;
+            activity.runOnUiThread(() -> {
+                if (path == null) {
+                    toastOn(activity, "保存失败：写文件被拒");
+                } else {
+                    toastOn(activity, "已保存到相册：" + path + "（" + (size / 1024) + "KB）");
+                    Logs.add("表情保存：成功 " + path + " " + size + "B ext=" + ext);
+                }
+            });
+        }, "doudi-save-sticker").start();
+    }
+
+    /**
+     * 从表情 content 里挖出图片地址。
+     *
+     * <p>不写死字段名：抖音的表情有几套结构（普通贴纸 / 表情包 / 收藏表情），
+     * 字段名还随版本变。这里递归扫所有 key 名含 {@code url} 的字符串，
+     * 再按「动图优先」排序 —— 同一份 content 里通常既有静态 png 又有动态 webp，
+     * 用户要的是会动的那个。
+     */
+    private static List<String> stickerUrls(String content) {
+        List<String> found = new ArrayList<>();
+        if (content == null) {
+            return found;
+        }
+        try {
+            collectUrls(new org.json.JSONObject(content), found, 0);
+        } catch (Throwable ignored) {
+        }
+        if (found.isEmpty()) {
+            // content 不是合法 JSON 时，直接把里面所有图片地址捞出来。
+            try {
+                java.util.regex.Matcher m = java.util.regex.Pattern
+                        .compile("https?://[^\"\\\\s]+").matcher(content);
+                while (m.find()) {
+                    String url = m.group().replace("\\/", "/");
+                    if (looksLikeImageUrl(url)) {
+                        found.add(url);
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        if (found.size() > 1) {
+            // 稳定排序：gif > webp > png/jpg，同分保持原顺序（Collections.sort 是稳定排序）。
+            // 不用 List#sort：它是 Java 8 的接口默认方法，低版本系统上不一定有。
+            java.util.Collections.sort(found, (a, b) ->
+                    Integer.compare(animScore(b), animScore(a)));
+        }
+        // 去重但保持顺序
+        List<String> out = new ArrayList<>();
+        for (String url : found) {
+            if (!out.contains(url)) {
+                out.add(url);
+            }
+        }
+        return out;
+    }
+
+    private static void collectUrls(Object node, List<String> out, int depth) {
+        if (node == null || depth > 8) {
+            return;
+        }
+        if (node instanceof String) {
+            // 数组元素（url_list / static_url_list）在这里命中。
+            String text = (String) node;
+            if (looksLikeImageUrl(text)) {
+                out.add(text.replace("\\/", "/"));
+            }
+            return;
+        }
+        if (node instanceof org.json.JSONObject) {
+            org.json.JSONObject obj = (org.json.JSONObject) node;
+            java.util.Iterator<String> keys = obj.keys();
+            while (keys.hasNext()) {
+                String key = keys.next();
+                Object value = obj.opt(key);
+                if (value instanceof String) {
+                    String text = (String) value;
+                    if (looksLikeImageUrl(text) && key.toLowerCase(java.util.Locale.US)
+                            .contains("url")) {
+                        out.add(text.replace("\\/", "/"));
+                    }
+                } else {
+                    collectUrls(value, out, depth + 1);
+                }
+            }
+        } else if (node instanceof org.json.JSONArray) {
+            org.json.JSONArray arr = (org.json.JSONArray) node;
+            for (int i = 0; i < arr.length(); i++) {
+                collectUrls(arr.opt(i), out, depth + 1);
+            }
+        }
+    }
+
+    private static boolean looksLikeImageUrl(String url) {
+        if (url == null || url.length() < 16) {
+            return false;
+        }
+        if (!url.startsWith("http")) {
+            return false;
+        }
+        String low = url.toLowerCase(java.util.Locale.US);
+        return low.contains(".gif") || low.contains(".webp") || low.contains(".png")
+                || low.contains(".jpg") || low.contains(".jpeg") || low.contains("image")
+                || low.contains("~tplv-");
+    }
+
+    /** 会动的排前面。 */
+    private static int animScore(String url) {
+        String low = url == null ? "" : url.toLowerCase(java.util.Locale.US);
+        if (low.contains(".gif")) {
+            return 3;
+        }
+        if (low.contains("webp")) {
+            return 2;
+        }
+        return 1;
+    }
+
+    /** 图片格式按文件头判断，其次看 URL 后缀。 */
+    private static String sniffImageExt(byte[] b, String url) {
+        if (b.length > 6 && b[0] == 'G' && b[1] == 'I' && b[2] == 'F') {
+            return "gif";
+        }
+        if (b.length > 12 && b[0] == 'R' && b[1] == 'I' && b[2] == 'F' && b[3] == 'F'
+                && b[8] == 'W' && b[9] == 'E' && b[10] == 'B' && b[11] == 'P') {
+            return "webp";
+        }
+        // HEIF / HEIC：抖音的表情动图就是这套（ftyp + heic/mif1/msf1 品牌）。
+        // 不认它就会被兜底成 webp，存出来的文件扩展名和内容不符，
+        // 相册、微信都打不开 —— 这是实测踩到的坑。
+        if (b.length > 12 && b[4] == 'f' && b[5] == 't' && b[6] == 'y' && b[7] == 'p') {
+            String brand = new String(b, 8, 4, java.nio.charset.StandardCharsets.US_ASCII)
+                    .toLowerCase(java.util.Locale.US);
+            if (brand.startsWith("heic") || brand.startsWith("heix")
+                    || brand.startsWith("mif1") || brand.startsWith("msf1")
+                    || brand.startsWith("hevc")) {
+                return "heic";
+            }
+            if (brand.startsWith("avif")) {
+                return "avif";
+            }
+        }
+        if (b.length > 8 && (b[0] & 0xFF) == 0x89 && b[1] == 'P' && b[2] == 'N' && b[3] == 'G') {
+            return "png";
+        }
+        if (b.length > 3 && (b[0] & 0xFF) == 0xFF && (b[1] & 0xFF) == 0xD8) {
+            return "jpg";
+        }
+        String low = url == null ? "" : url.toLowerCase(java.util.Locale.US);
+        for (String ext : new String[] {"heic", "heif", "avif", "gif", "webp", "png", "jpg", "jpeg"}) {
+            if (low.contains("." + ext) || low.contains("-" + ext + ":")) {
+                return "heif".equals(ext) || "heic".equals(ext) ? "heic"
+                        : ("jpeg".equals(ext) ? "jpg" : ext);
+            }
+        }
+        return "webp";
+    }
+
+    /** 写入系统相册目录（Android 10+ 走 MediaStore，无需任何权限）。 */
+    private static String writeImage(Activity activity, String name, byte[] data, String ext) {
+        String mime = "gif".equals(ext) ? "image/gif"
+                : ("webp".equals(ext) ? "image/webp"
+                : ("png".equals(ext) ? "image/png"
+                : ("heic".equals(ext) ? "image/heic"
+                : ("avif".equals(ext) ? "image/avif" : "image/jpeg"))));
+        try {
+            if (android.os.Build.VERSION.SDK_INT >= 29) {
+                android.content.ContentValues v = new android.content.ContentValues();
+                v.put(android.provider.MediaStore.Images.Media.DISPLAY_NAME, name);
+                v.put(android.provider.MediaStore.Images.Media.MIME_TYPE, mime);
+                v.put(android.provider.MediaStore.Images.Media.RELATIVE_PATH,
+                        android.os.Environment.DIRECTORY_PICTURES + "/DouDi");
+                android.net.Uri uri = activity.getContentResolver().insert(
+                        android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI, v);
+                if (uri != null) {
+                    java.io.OutputStream os = activity.getContentResolver().openOutputStream(uri);
+                    if (os != null) {
+                        os.write(data);
+                        os.close();
+                        return "Pictures/DouDi/" + name;
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            Logs.error("表情保存：MediaStore 失败 " + t.getClass().getSimpleName());
+        }
+        // 兜底：应用专属目录，不需要权限；路径会一起返回给用户。
+        try {
+            java.io.File dir = new java.io.File(activity.getExternalFilesDir(
+                    android.os.Environment.DIRECTORY_PICTURES), "DouDi");
+            if (!dir.exists()) {
+                dir.mkdirs();
+            }
+            java.io.File out = new java.io.File(dir, name);
+            java.io.FileOutputStream fos = new java.io.FileOutputStream(out);
+            fos.write(data);
+            fos.close();
+            return out.getAbsolutePath();
+        } catch (Throwable t) {
+            Logs.error("表情保存：写文件失败 " + t.getClass().getSimpleName());
+            return null;
+        }
+    }
+
+    /**
+     * 表情用的「图片」图标：圆角相框 + 右下角下载箭头。
+     *
+     * <p>和语音的 {@link SaveIconDrawable} 区分开，不然菜单里两项图标一模一样，
+     * 用户分不清点哪个。
+     */
+    private static final class StickerIconDrawable extends Drawable {
+        private final android.graphics.Paint paint;
+
+        StickerIconDrawable(int color) {
+            paint = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+            paint.setColor(color);
+            paint.setStyle(android.graphics.Paint.Style.STROKE);
+            paint.setStrokeCap(android.graphics.Paint.Cap.ROUND);
+            paint.setStrokeJoin(android.graphics.Paint.Join.ROUND);
+        }
+
+        @Override
+        public void draw(Canvas canvas) {
+            android.graphics.Rect b = getBounds();
+            float w = b.width();
+            float h = b.height();
+            paint.setStrokeWidth(Math.max(2f, w * 0.085f));
+            // 相框
+            android.graphics.RectF frame = new android.graphics.RectF(
+                    b.left + w * 0.10f, b.top + h * 0.14f,
+                    b.right - w * 0.10f, b.bottom - h * 0.14f);
+            canvas.drawRoundRect(frame, w * 0.16f, w * 0.16f, paint);
+            // 里面的山（图片标志）
+            float baseY = frame.bottom - h * 0.10f;
+            android.graphics.Path path = new android.graphics.Path();
+            path.moveTo(frame.left + w * 0.10f, baseY);
+            path.lineTo(frame.left + w * 0.34f, baseY - h * 0.22f);
+            path.lineTo(frame.left + w * 0.52f, baseY - h * 0.06f);
+            path.lineTo(frame.right - w * 0.10f, baseY);
+            canvas.drawPath(path, paint);
+        }
+
+        @Override
+        public void setAlpha(int alpha) {
+            paint.setAlpha(alpha);
+        }
+
+        @Override
+        public void setColorFilter(android.graphics.ColorFilter cf) {
+            paint.setColorFilter(cf);
+        }
+
+        @Override
+        public int getOpacity() {
+            return android.graphics.PixelFormat.TRANSLUCENT;
+        }
+    }
+
     /**
      * 在抖音自己的缓存目录里找这条语音的音频文件。
      *
@@ -3909,6 +4730,13 @@ public final class VoiceForwardHook {
     // ---------------- 反射小工具 ----------------
 
     private static Object messageFromView(View view) {
+        // ① Flare 行：这个版本的聊天行是 canvas 自绘的，消息**不在 ViewHolder 的字段里**，
+        //    而是挂了一个 Kotlin 的 Function0（getMessageGetter）。长按拿到的气泡 View
+        //    自己就挂着它，直接问最快 —— 之前只扫字段，所以永远是「锚点=无」。
+        Object viaGetter = messageViaGetter(view, 0);
+        if (viaGetter != null) {
+            return viaGetter;
+        }
         View recycler = findRecycler(view);
         if (recycler == null) {
             return null;
@@ -3944,7 +4772,132 @@ public final class VoiceForwardHook {
             }
             clazz = clazz.getSuperclass();
         }
+        // ② 字段里没有，就从 holder 上再问一次「取消息的函数」。
+        return messageViaGetter(holder, 0);
+    }
+
+    /**
+     * 问「取消息的函数」：{@code getMessageGetter()} / {@code getMessageProvider()} / {@code getMessage()}。
+     *
+     * <p>Flare 的行把 Message 藏在业务对象里，只扫字段永远拿不到 —— 这就是
+     * 「识别到长按菜单、但没取到 Message、保存按钮不出现」的根因。
+     * 拿到的是 Kotlin 的 {@code Function0}，再 {@code invoke()} 一次才是 Message。
+     *
+     * @param target View / ViewHolder / 业务对象都行
+     */
+    private static Object messageViaGetter(Object target, int depth) {
+        if (target == null || depth > 2) {
+            return null;
+        }
+        try {
+            for (Method m : noArgMethods(target.getClass())) {
+                String name = m.getName().toLowerCase(java.util.Locale.ROOT);
+                if (!name.contains("messagegetter") && !name.contains("messageprovider")
+                        && !name.equals("getmessage")) {
+                    continue;
+                }
+                Object fn;
+                try {
+                    fn = m.invoke(target);
+                } catch (Throwable ignored) {
+                    continue;
+                }
+                Object message = callFunction(fn);
+                if (message != null) {
+                    return message;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        // 再往业务对象里挖一层：Flare 的 CellInteract 把消息挂在自己身上。
+        for (Class<?> type = target.getClass(); type != null && type != Object.class;
+             type = type.getSuperclass()) {
+            for (Field field : declaredFields(type)) {
+                if (field.getType().isPrimitive()) {
+                    continue;
+                }
+                try {
+                    field.setAccessible(true);
+                    Object value = field.get(target);
+                    if (value == null) {
+                        continue;
+                    }
+                    String name = value.getClass().getName();
+                    if (name.startsWith("java.") || name.startsWith("android.")
+                            || name.startsWith("kotlin.")) {
+                        continue;
+                    }
+                    Object found = messageViaGetter(value, depth + 1);
+                    if (found != null) {
+                        return found;
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        }
         return null;
+    }
+
+    /** 把 {@code Function0} / {@code Supplier} / {@code Callable} 叫一声，取它返回的 Message。 */
+    private static Object callFunction(Object fn) {
+        if (fn == null) {
+            return null;
+        }
+        for (String name : CALL_NAMES) {
+            try {
+                Method call = fn.getClass().getMethod(name);
+                if (call.getParameterTypes().length != 0) {
+                    continue;
+                }
+                Object value = call.invoke(fn);
+                if (value != null && value.getClass().getName().contains("Message")) {
+                    return value;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return null;
+    }
+
+    private static final String[] CALL_NAMES = {"invoke", "get", "call"};
+
+    /** 反射元数据缓存：长按时要对整行对象枚举字段/方法，不缓存的话每次都要复制数组。 */
+    private static final java.util.Map<Class<?>, Method[]> GETTERS =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private static final java.util.Map<Class<?>, Field[]> FIELDS =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    private static Method[] noArgMethods(Class<?> type) {
+        Method[] cached = GETTERS.get(type);
+        if (cached != null) {
+            return cached;
+        }
+        Method[] all = type.getMethods();
+        int size = 0;
+        for (Method m : all) {
+            if (m.getParameterTypes().length == 0) {
+                size++;
+            }
+        }
+        Method[] out = new Method[size];
+        int index = 0;
+        for (Method m : all) {
+            if (m.getParameterTypes().length == 0) {
+                out[index++] = m;
+            }
+        }
+        GETTERS.put(type, out);
+        return out;
+    }
+
+    private static Field[] declaredFields(Class<?> type) {
+        Field[] cached = FIELDS.get(type);
+        if (cached != null) {
+            return cached;
+        }
+        Field[] out = type.getDeclaredFields();
+        FIELDS.put(type, out);
+        return out;
     }
 
     private static View findRecycler(View view) {

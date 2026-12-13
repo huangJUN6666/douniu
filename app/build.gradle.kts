@@ -30,8 +30,8 @@ android {
         applicationId = "com.doudi.module"
         minSdk = 28
         targetSdk = 35
-        versionCode = 228
-        versionName = if (hostOnly) "1.42-host" else "1.42"
+        versionCode = 309
+        versionName = if (hostOnly) "1.51-host" else "1.51"
 
         // 面板首页「构建时间」用：编译这一刻的时间戳，写死进 BuildConfig。
         buildConfigField("String", "BUILD_TIME", "\"$buildTime\"")

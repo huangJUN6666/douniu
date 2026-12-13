@@ -37,7 +37,17 @@ public final class Logs {
     private Logs() {
     }
 
-    /** 只把「钱相关」的行落成文件：OPPO 把应用日志从 logcat 滤掉了，抓不到回执结构。 */
+    /**
+     * 「钱相关」的日志单独落一份文件。
+     *
+     * <p><b>必须是异步的。</b>这里原来是同步开 FileWriter 写盘，而 add() 被大量钩子
+     * 在**主线程**调用（每来一条消息就调好几次）。存储一慢，主线程就卡在 write/close 上：
+     * 表现是界面掉帧、按键处理被拖到超时（「返回点了没反应」）、心跳线程一起卡死
+     * （「后台监控心跳」停在某一秒再也不动）。改成入队 + 后台线程写。
+     */
+    private static final java.util.concurrent.LinkedBlockingQueue<String> MONEY_QUEUE =
+            new java.util.concurrent.LinkedBlockingQueue<>(2000);
+
     private static void mirror(String message) {
         if (message == null) {
             return;
@@ -46,7 +56,38 @@ public final class Logs {
         // 而「后台到底有没有在识别」这件事只能靠这份文件事后核对。
         if (!(message.contains("回执") || message.contains("到账") || message.contains("金额")
                 || message.contains("转账") || message.contains("红包")
-                || message.contains("后台监控"))) {
+                || message.contains("后台监控")
+                // 群回复链路也要落盘。
+                // OPPO 的 logcat 缓冲被抖音自己的日志一冲就没，而「到底进没进群、
+                // 读到了什么、AI 为什么没接」只能靠这份文件事后核对 ——
+                // 之前排查全卡在「日志已经被冲掉了」上。
+                || message.contains("群巡逻")
+                || message.contains("大肥鱼界面")
+                || message.contains("大肥鱼群聊")
+                || message.contains("大肥鱼上下文")
+                || message.contains("消息表")
+                || message.contains("按键探针"))) {
+            return;
+        }
+        try {
+            if (MONEY_QUEUE.size() > 1500) {
+                return;     // 宁可丢日志，也绝不阻塞调用线程
+            }
+            MONEY_QUEUE.offer(new SimpleDateFormat("HH:mm:ss", Locale.CHINA)
+                    .format(new java.util.Date()) + " " + message);
+            ensureFileWriter();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 由后台写日志线程调用：把攒下的「钱相关」行批量刷到 doudi_money.txt。 */
+    private static void flushMoney() {
+        if (MONEY_QUEUE.isEmpty()) {
+            return;
+        }
+        java.util.List<String> batch = new java.util.ArrayList<>();
+        MONEY_QUEUE.drainTo(batch, 200);
+        if (batch.isEmpty()) {
             return;
         }
         try {
@@ -66,9 +107,12 @@ public final class Logs {
             if (file.length() > 512 * 1024) {
                 file.delete();
             }
+            StringBuilder sb = new StringBuilder(4096);
+            for (String line : batch) {
+                sb.append(line).append('\n');
+            }
             java.io.FileWriter writer = new java.io.FileWriter(file, true);
-            writer.write(new SimpleDateFormat("HH:mm:ss", Locale.CHINA)
-                    .format(new java.util.Date()) + " " + message + "\n");
+            writer.write(sb.toString());
             writer.close();
         } catch (Throwable ignored) {
         }
@@ -91,6 +135,42 @@ public final class Logs {
     private static volatile Thread fileWriter;
     private static volatile java.io.File logFile;
 
+    /** 队列里用这个字符把「分类」和「正文」分开，避免额外包装对象。 */
+    private static final char SEP = '\u0001';
+
+    /**
+     * 按功能给日志分类。
+     *
+     * <p>所有功能写同一个文件时不会「冲突」（单线程顺序追加，不会丢也不会乱），
+     * 但排查时非常难用：看不出谁在动，心跳停了也不知道停的是哪个功能。
+     * 这里按关键词分到各自文件，同时 doudi.log 仍然保留全量时间线。
+     */
+    private static String categoryOf(String m) {
+        if (m == null || m.isEmpty()) {
+            return "main";
+        }
+        if (m.contains("红包") || m.contains("领取") || m.contains("set_id")) {
+            return "red";
+        }
+        if (m.contains("余额") || m.contains("金额") || m.contains("伪装")) {
+            return "balance";
+        }
+        if (m.contains("返回") || m.contains("导航") || m.contains("探针")) {
+            return "nav";
+        }
+        if (m.contains("巡逻") || m.contains("大肥鱼") || m.contains("回复")
+                || m.contains("会话") || m.contains("群")) {
+            return "chat";
+        }
+        if (m.contains("广告") || m.contains("金币") || m.contains("任务")) {
+            return "task";
+        }
+        if (m.contains("视频") || m.contains("过滤") || m.contains("保存")) {
+            return "feed";
+        }
+        return "main";
+    }
+
     private static void fileLog(String message) {
         try {
             if (logFile == null) {
@@ -102,7 +182,7 @@ public final class Logs {
             if (FILE_QUEUE.size() > 3000) {
                 return;     // 丢弃而不是阻塞
             }
-            FILE_QUEUE.offer(String.valueOf(message));
+            FILE_QUEUE.offer(categoryOf(message) + SEP + message);
             ensureFileWriter();
         } catch (Throwable ignored) {
         }
@@ -147,15 +227,46 @@ public final class Logs {
                         new java.text.SimpleDateFormat("HH:mm:ss.SSS", java.util.Locale.US);
                 while (true) {
                     try {
-                        String first = FILE_QUEUE.take();
-                        StringBuilder batch = new StringBuilder(4096);
-                        appendLine(batch, format, first);
+                        // 带超时的 take：平时靠它省电，但钱日志（MONEY_QUEUE）不等主日志，
+                        // 所以最多 300ms 也要醒一次把它刷掉。
+                        String first = FILE_QUEUE.poll(300L, java.util.concurrent.TimeUnit.MILLISECONDS);
+                        if (first == null) {
+                            flushMoney();
+                            continue;
+                        }
+                        java.util.List<String> lines = new java.util.ArrayList<>();
+                        lines.add(first);
                         java.util.List<String> more = new java.util.ArrayList<>();
                         FILE_QUEUE.drainTo(more, 199);
-                        for (String line : more) {
-                            appendLine(batch, format, line);
+                        lines.addAll(more);
+
+                        // 全量 + 按功能分桶：一次遍历同时产出两份，
+                        // 全量的写 doudi.log，分类的写 doudi_<功能>.log。
+                        StringBuilder all = new StringBuilder(8192);
+                        java.util.Map<String, StringBuilder> buckets =
+                                new java.util.LinkedHashMap<>();
+                        for (String raw : lines) {
+                            int cut = raw.indexOf(SEP);
+                            String cat = cut > 0 ? raw.substring(0, cut) : "main";
+                            String body = cut > 0 ? raw.substring(cut + 1) : raw;
+                            String ts = format.format(new java.util.Date());
+                            all.append(ts).append("  ").append(body).append('\n');
+                            if (!"main".equals(cat)) {
+                                StringBuilder bucket = buckets.get(cat);
+                                if (bucket == null) {
+                                    bucket = new StringBuilder(2048);
+                                    buckets.put(cat, bucket);
+                                }
+                                bucket.append(ts).append("  ").append(body).append('\n');
+                            }
                         }
-                        writeBatch(batch.toString());
+                        writeTo(logFile, all.toString());
+                        for (java.util.Map.Entry<String, StringBuilder> e : buckets.entrySet()) {
+                            writeTo(fileFor(e.getKey()), e.getValue().toString());
+                        }
+                        // 钱相关日志一起刷：两份日志共用这一个后台线程，
+                        // 主线程永远不做磁盘 IO。
+                        flushMoney();
                         Thread.sleep(120L);
                     } catch (InterruptedException ignored) {
                         return;
@@ -173,9 +284,31 @@ public final class Logs {
         sb.append(format.format(new java.util.Date())).append("  ").append(line).append('\n');
     }
 
-    private static void writeBatch(String text) {
-        java.io.File file = logFile;
-        if (file == null) {
+    /** 分类日志文件（doudi_red.log 等），按需创建并缓存。 */
+    private static final java.util.Map<String, java.io.File> CAT_FILES =
+            new java.util.HashMap<>();
+
+    private static java.io.File fileFor(String category) {
+        if (category == null || "main".equals(category)) {
+            return logFile;
+        }
+        synchronized (CAT_FILES) {
+            java.io.File cached = CAT_FILES.get(category);
+            if (cached != null) {
+                return cached;
+            }
+            java.io.File base = logFile;
+            if (base == null) {
+                return base;
+            }
+            java.io.File f = new java.io.File(base.getParentFile(), "doudi_" + category + ".log");
+            CAT_FILES.put(category, f);
+            return f;
+        }
+    }
+
+    private static void writeTo(java.io.File file, String text) {
+        if (file == null || text == null || text.isEmpty()) {
             return;
         }
         try {

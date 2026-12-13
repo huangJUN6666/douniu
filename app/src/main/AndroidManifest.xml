@@ -20,6 +20,7 @@
     <queries>
         <package android:name="com.ss.android.ugc.aweme" />
         <package android:name="com.ss.android.ugc.aweme.lite" />
+        <package android:name="com.ss.android.ugc.live" />
         <!-- 设置页「关于 → 交流群组」要拉起浏览器打开 t.me 链接；
              Android 11+ 不声明就查不到能处理 http/https 的 App，点了没反应 -->
         <intent>
@@ -51,6 +52,19 @@
             android:exported="true">
             <intent-filter>
                 <action android:name="com.doudi.module.ALIVE" />
+            </intent-filter>
+        </receiver>
+
+        <!--
+            「系统级点击」执行端：抖音里的钩子发广播过来，这里以模块自己的 uid 跑
+            su -c input tap。root 只给模块，宿主抖音依旧拿不到 —— 详见 TapReceiver 注释。
+            必须 exported：发送方是抖音进程，不是本 App。
+        -->
+        <receiver
+            android:name=".TapReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.doudi.module.TAP" />
             </intent-filter>
         </receiver>
 

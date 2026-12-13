@@ -49,6 +49,13 @@ public final class ChatTweaks {
     private static volatile Method getMsgId;
     private static volatile Method getCreatedTime;
     private static volatile Method getSender;
+    /**
+     * 原始的 {@code Message#isRecalled}。
+     *
+     * 轮询入口要用它主动问「这条是不是撤回过」：撤回发生后宿主不一定回头调用这个方法
+     * （实测有时只在整屏绑定时才问），光等钩子触发就会一条红字都看不到。
+     */
+    private static volatile Method sIsRecalled;
     /** 时间也可能只存在于字段里（方法名被混淆掉了）。 */
     private static volatile java.lang.reflect.Field createdTimeField;
 
@@ -73,11 +80,11 @@ public final class ChatTweaks {
      * 不去重的话同一条会反复弹提示；而 getContent 又要靠这个集合
      * 判断"这条该不该加已撤回标记"。
      */
-    private static final java.util.LinkedHashMap<String, Long> RECALLED =
-            new java.util.LinkedHashMap<String, Long>(32, 0.75f, true) {
+    private static final java.util.LinkedHashMap<String, String> RECALLED =
+            new java.util.LinkedHashMap<String, String>(32, 0.75f, true) {
                 @Override
                 protected boolean removeEldestEntry(
-                        java.util.Map.Entry<String, Long> eldest) {
+                        java.util.Map.Entry<String, String> eldest) {
                     // 只留最近 200 条：再多也没有回溯价值，还会占内存。
                     return size() > 200;
                 }
@@ -85,6 +92,18 @@ public final class ChatTweaks {
 
     private static final android.os.Handler MAIN =
             new android.os.Handler(android.os.Looper.getMainLooper());
+
+    /**
+     * 极速版插件链的排查钩子开关。
+     *
+     * <p>这些钩子（ClassLoader#loadClass、BaseDexClassLoader 构造器、插件 apk 全量扫描、
+     * Message 构造追踪）是为了查「极速版骰子为什么不生效」临时加的，每个类加载都要过一遍，
+     * 真机上会把冷启动拖到一分半以上 —— 启动页一直等不到 MainActivity，看着就像卡死。
+     *
+     * <p>问题已经查清（走 getContent 改写那条路），这里默认关掉。
+     * 以后要再查插件链，把它改成 true 即可，代码都还在。
+     */
+    private static final boolean PLUGIN_DEBUG = false;
 
     /** 撤回日志只打前几条，避免刷屏时把日志缓冲冲掉。 */
     private static final java.util.concurrent.atomic.AtomicInteger RECALL_LOGGED =
@@ -111,6 +130,30 @@ public final class ChatTweaks {
     /** getContent 被调用次数：用来确认钩子在极速版里到底活没活。 */
     private static final java.util.concurrent.atomic.AtomicInteger CONTENT_CALLS =
             new java.util.concurrent.atomic.AtomicInteger();
+
+    /**
+     * 骰子开关的 1 秒缓存。
+     *
+     * <p>这条判断要挂在 {@code Message#getContent} 钩子的最前面 —— 聊天页每渲染一条消息
+     * 就会调用好几次，一次会话下来实测能到 50 万次。以前不管骰子开没开，都要往下走
+     * 三趟字符串 contains（正文可能四五千字），再判一次 isSelf。
+     * 这些「白干」全压在主线程上，返回键的 down/up 跟踪就被挤断了 ——
+     * 表现就是「会话里返回点了没反应」。
+     *
+     * <p>骰子点数 0 表示「不指定、保持原样」，也就是这个功能没在用，直接放行。
+     * 缓存 1 秒：面板里改完点数最迟 1 秒生效，人感觉不到。
+     */
+    private static volatile int sDiceValue;
+    private static volatile long sDiceAt = -1L;
+
+    private static boolean diceOff() {
+        long now = System.currentTimeMillis();
+        if (now - sDiceAt > 1000L) {
+            sDiceValue = Config.diceValue();
+            sDiceAt = now;
+        }
+        return sDiceValue == 0;
+    }
 
     /** 自己发的骰子原文只打前几条（每行 1200 字，多了会冲掉日志）。 */
     private static final java.util.concurrent.atomic.AtomicInteger SELF_DICE_DUMP =
@@ -142,6 +185,7 @@ public final class ChatTweaks {
             }
             Method isRecalled = messageClass.getDeclaredMethod("isRecalled");
             isRecalled.setAccessible(true);
+            sIsRecalled = isRecalled;
             // 必须在这里初始化，不能指望 installDice 里那次赋值：
             // 两个方法是同一个线程里先后执行的，防撤回先跑，
             // 那时 getContent 还是 null，下面的"内容还在不在"校验就会
@@ -194,6 +238,11 @@ public final class ChatTweaks {
                     }
                 }
                 if (!(content instanceof String) || ((String) content).isEmpty()) {
+                    // 正文已经被宿主清空（现场表现：气泡变成 "Recall Content Hided"）。
+                    // 这时不能把 isRecalled 改成 false —— 下游会拿空正文当正常消息解析、直接 NPE。
+                    // 但**必须记下 id**：正文没了，红字角标还能靠 id 标上去，
+                    // 否则用户看到的就是「防撤回失效、也没有任何提示」。
+                    rememberRecalled(message, null);
                     return result;
                 }
                 if (RECALL_LOGGED.get() < 5) {
@@ -206,35 +255,20 @@ public final class ChatTweaks {
                     }
                     Logs.trace("防撤回：type=" + type + " content=" + head((String) content));
                 }
-                // 消息保住了：记下 id，让角标层去对应的那一行右下角写「用户已撤回」。
-                rememberRecalled(message);
+                // 消息保住了：记下 id 和正文，让角标层去对应那一行右下角写「用户已撤回」。
+                rememberRecalled(message, (String) content);
                 return Boolean.FALSE;
             });
-            // 正文里的历史标记要清掉。
-            // 老版本把「（用户已撤回）」直接拼进 content，宿主把它连同消息存进了本地库，
-            // 换版本也不会消失 —— 不清就一直是黑字，还会和新角标叠在一起。
-            if (getContent != null) {
-                try {
-                    module.hook(getContent).intercept((XposedInterface.Chain chain) -> {
-                        Object result = chain.proceed();
-                        try {
-                            if (result instanceof String) {
-                                String cleaned = stripLegacyTag((String) result);
-                                if (cleaned != null) {
-                                    return cleaned;
-                                }
-                            }
-                        } catch (Throwable ignored) {
-                        }
-                        return result;
-                    });
-                } catch (Throwable t) {
-                    Log.w(TAG, "旧标记清理挂接失败 " + t);
-                }
-            }
+            // 旧标记清理已经删除：它 hook 的是 Message#getContent，只为了把老版本
+            // 拼进正文的「（用户已撤回）」抹掉 —— 收益极小，代价是会话页返回失录。
+            // 2026-12-06 实测：hook getContent 这条链会让宿主返回键彻底失效
+            // （按键收到了、onBackPressed 也走了，页面就是不动），
+            // 而防撤回真正依赖的是 isRecalled，跟这个方法无关。
             // 聊天列表每次绑定都会问 msgType，正好当作"该重画角标了"的触发点：
             // 滚动复用、重新绑定、进页面都会经过这里。
             installBadgeTrigger(module, messageClass);
+            // 光靠宿主回调不够：再起一个只在会话页跑的轮询，主动去问每行「撤回了吗」。
+            RecallBadge.start();
             Logs.add("防撤回已挂接 Message#isRecalled，撤回消息右下角标注「用户已撤回」");
             return true;
         } catch (Throwable t) {
@@ -293,12 +327,15 @@ public final class ChatTweaks {
      * 为什么必须去重：isRecalled 在列表每次绑定都会调用，
      * 同一条消息一屏内可能被问十几次，不去重就会反复触发扫描。
      */
-    private static void rememberRecalled(Object message) {
+    private static void rememberRecalled(Object message, String content) {
         String id = msgIdOf(message);
+        // 除了 id，还要存正文：这个版本的列表行拿不到消息对象（现场日志 消息行=0），
+        // 角标只能靠「屏幕上这段文字」反查气泡，正文就是唯一的锚点。
+        String text = textFromContent(content);
         boolean first;
         synchronized (RECALLED) {
             first = !RECALLED.containsKey(id);
-            RECALLED.put(id, System.currentTimeMillis());
+            RECALLED.put(id, text == null ? "" : text);
         }
         if (!first) {
             return;
@@ -374,6 +411,81 @@ public final class ChatTweaks {
     static boolean hasRecalled() {
         synchronized (RECALLED) {
             return !RECALLED.isEmpty();
+        }
+    }
+
+    /**
+     * 从消息正文里抽出人能看见的那段文字。
+     *
+     * <p>这个版本的 content 是一段 JSON：{@code {"type":0,...,"text":"Xxw",...}}，
+     * 也见过直接是纯文本的老格式。不做完整 JSON 解析 —— 正文里可能带表情、
+     * 转义和嵌套结构，手写解析器出错概率比正则高，而这里只需要一个「锚点字符串」。
+     */
+    static String textFromContent(String content) {
+        if (content == null) {
+            return null;
+        }
+        String raw = content.trim();
+        if (raw.isEmpty()) {
+            return null;
+        }
+        int at = raw.indexOf("\"text\":\"");
+        if (at < 0) {
+            // 纯文本消息：整段就是正文。
+            return raw.length() <= 120 ? raw : raw.substring(0, 120);
+        }
+        StringBuilder out = new StringBuilder();
+        for (int i = at + 8; i < raw.length(); i++) {
+            char c = raw.charAt(i);
+            if (c == '\\') {
+                // 跳过转义：双引号、反斜杠、换行这类都只取本体，反正只用来比对。
+                if (i + 1 < raw.length()) {
+                    char next = raw.charAt(++i);
+                    if (next == 'n' || next == 't' || next == 'r') {
+                        out.append(' ');
+                    } else if (next != 'u') {
+                        out.append(next);
+                    }
+                }
+                continue;
+            }
+            if (c == '"') {
+                break;
+            }
+            out.append(c);
+        }
+        String text = out.toString().trim();
+        return text.isEmpty() ? null : text;
+    }
+
+    /** 已撤回消息的正文快照，角标层用它在屏幕上反查气泡。 */
+    static String[] recalledTexts() {
+        synchronized (RECALLED) {
+            java.util.ArrayList<String> out = new java.util.ArrayList<>(RECALLED.size());
+            for (String text : RECALLED.values()) {
+                if (text != null && !text.isEmpty()) {
+                    out.add(text);
+                }
+            }
+            return out.toArray(new String[0]);
+        }
+    }
+
+    /**
+     * 主动问一条消息「你有没有被撤回」。
+     *
+     * <p>调的是宿主原始的 isRecalled，会经过我们自己的钩子，于是「记录 id + 请求重画角标」
+     * 这套副作用照样发生 —— 不必依赖宿主什么时候才愿意主动调用这个方法。
+     * 实测撤回发生后宿主并不一定会回头问一遍，光等钩子触发就会一条红字都看不到。
+     */
+    static void probeRecalled(Object message) {
+        Method method = sIsRecalled;
+        if (method == null || message == null) {
+            return;
+        }
+        try {
+            method.invoke(message);
+        } catch (Throwable ignored) {
         }
     }
 
@@ -459,7 +571,9 @@ public final class ChatTweaks {
 
             // 诊断：所有消息都会走 getMsgType，这里把带「骰」字的消息原样打出来，
             // 用来确认抖音当前版本骰子消息的真实 msgType 和 content 结构。
-            installMessageSampler(module, getMsgType);
+            if (PLUGIN_DEBUG) {
+                installMessageSampler(module, getMsgType);
+            }
 
             MethodDataList candidates = DexKit.findMethod(apkPath, new FindMethod()
                     .matcher(new MethodMatcher().usingStrings(SEND_MARKERS)));
@@ -517,24 +631,33 @@ public final class ChatTweaks {
 
             // 极速版真正的那条链：IM 是插件，发送步骤在插件 apk 里。
             // 宿主 apk 里那份同名类只是壳，发送时根本不用它。
-            installPluginDiceHooks(module, apkPath);
+            // 排查结束，默认关闭：插件全量扫描 + loadClass 全局钩子会把启动拖到一分多钟。
+            if (PLUGIN_DEBUG) {
+                installPluginDiceHooks(module, apkPath);
+            }
 
             // 诊断：把 Message 的方法表打出来。
             // 极速版两条兜底（getContent / setContent）都没被调用过，说明它取内容用的是
             // 别的方法名 —— 不看一眼方法表就只能瞎猜。
-            dumpMessageMethods(classLoader, messageClass);
+            if (PLUGIN_DEBUG) {
+                dumpMessageMethods(classLoader, messageClass);
+            }
 
             // 诊断：发骰子时到底构造了哪个消息对象。
             // 如果连构造器都没被触发，说明极速版用的是另一套消息模型（或另一个
             // ClassLoader 加载的同名类），继续在 getContent 上打转就是白费劲。
-            installMessageConstructorTrace(module, messageClass);
+            if (PLUGIN_DEBUG) {
+                installMessageConstructorTrace(module, messageClass);
+            }
 
             // 关键：监听 Message 类的加载。
             // 极速版的 IM 是插件化的，同一个 com.bytedance.im.core.model.Message
             // 可能被两个 ClassLoader 各加载一份 —— 挂在 A 上的钩子对 B 的实例完全不生效，
             // 表现就是「钩子显示已挂接，实际一次都不触发」。谁加载出来就挂谁。
-            installMessageClassWatcher(module);
-            installDexWatcher(module);
+            if (PLUGIN_DEBUG) {
+                installMessageClassWatcher(module);
+                installDexWatcher(module);
+            }
 
             // 再挂一层兜底：直接改 getContent() 的返回值。
             installDiceContentHook(module, getContent, classLoader);
@@ -575,8 +698,45 @@ public final class ChatTweaks {
      *   <li>点数没设置（0）时完全不介入。</li>
      * </ol>
      */
+    /**
+     * 骰子改写要不要挂 {@code Message#getContent}。
+     *
+     * <p><b>默认关闭，且必须保持关闭。</b>实测这一条钩子在会话页每秒被调几十万次
+     * （日志：{@code 骰子诊断[包装 Message]：getContent 已调用 5300000 次}），
+     * 代价有三层：
+     * <ol>
+     *   <li>主线程被拖慢，列表绑定卡顿；</li>
+     *   <li>它是 {@code getContent} 注入点 —— 2026-12-06 的对照实验证明，
+     *       这个注入点正是「会话页返回键失灵」的直接原因；</li>
+     *   <li>改写会让撤回消息的正文读不到原文，连带影响防撤回角标。</li>
+     * </ol>
+     * 主版抖音的骰子改写另有三个注入点（发送步骤 / setContent / 分发器），
+     * 不依赖这一条；极速版要再查时，改成 {@code true} 单独验证。
+     */
+    private static final boolean DICE_CONTENT_HOOK = false;
+
+    /**
+     * 极速版是否允许挂 {@code getContent} 改写骰子。
+     *
+     * <p>主版一律不挂：那个注入点是会话页返回键的死穴。
+     * 极速版单独放行 —— 它的会话返回链路和主版不同（历史实测未受影响），
+     * 而骰子改写只有这条路在极速版上真的会被调用。
+     * 若极速版也出现返回失灵，把这里改成 {@code false} 即可。
+     */
+    private static boolean diceContentHookOn() {
+        if (DICE_CONTENT_HOOK) {
+            return true;
+        }
+        String host = com.doudi.module.DouDiModule.hostPackage();
+        return host != null && host.endsWith(".lite");
+    }
+
     private static void installDiceContentHook(XposedModule module, Method contentMethod,
                                                ClassLoader loader) {
+        if (!diceContentHookOn()) {
+            Logs.add("骰子内容改写：主版已停用 getContent 钩子（返回键死穴），仅极速版启用");
+            return;
+        }
         // 先挂 SDK 里那个真正的 Message。
         // MessageClass.find() 认回来的是抖音自己那层包装，而发送链路上流转的是
         // com.bytedance.im.core.model.Message（SDK 类，未混淆，两版同名）——
@@ -1156,7 +1316,9 @@ public final class ChatTweaks {
             String name = element.getClassName();
             if (name.startsWith("java.lang.Thread")
                     || name.startsWith("io.github.libxposed")
-                    || name.startsWith("com.doudi.module.hook.ChatTweaks")) {
+                    // 用运行时类名：这条日志辅助在 release 混淆后类名会变，
+                    // 写死字符串会导致自己的栈帧过滤不掉（只影响日志可读性，但没必要留着）。
+                    || name.startsWith(ChatTweaks.class.getName())) {
                 continue;
             }
             builder.append(element.getClassName())
@@ -1248,13 +1410,19 @@ public final class ChatTweaks {
         try {
             module.hook(contentMethod).intercept((XposedInterface.Chain chain) -> {
                 Object result = chain.proceed();
+                // 骰子没开就立刻放行，不做任何字符串扫描。
+                // 这个钩子一次会话能跑几十万次，是聊天页主线程最大的固定开销。
+                if (diceOff()) {
+                    return result;
+                }
                 try {
                     if (result instanceof String) {
                         String raw = (String) result;
                         int calls = CONTENT_CALLS.incrementAndGet();
                         // 心跳：确认这条钩子在极速版里真的被调用过。
                         // 之前极速版改写不生效，最先要排除的就是「钩子根本没跑」。
-                        if (calls == 10 || calls == 50 || calls == 200 || calls % 1000 == 0) {
+                        if (calls == 10 || calls == 50 || calls == 200 || calls == 1000
+                                || calls % 50000 == 0) {
                             Logs.add("骰子诊断[" + label + "]：getContent 已调用 "
                                     + calls + " 次");
                         }

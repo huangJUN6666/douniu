@@ -21,6 +21,11 @@ import java.util.List;
  * 顺序就是消息页的顺序，不再依赖历史缓存猜。
  *
  * <p>只在需要时扫一次（打开面板时），不做常驻监听。
+ *
+ * <p><b>实现备注</b>：这里并不是逐行读 TextView。宿主那一版会话列表是自绘的虚拟节点，
+ * 文字压根没进 View 树，所以真正取名字的办法是把整屏截下来丢给本地 OCR
+ * （MLKit 的 text-recognition 裁剪版，只认简体中文），按行框的 y 坐标聚成一条会话。
+ * 「class 名叫 Scanner」就是那时候留下的，别指望在这个类里找到 findViewById。
  */
 public final class MessageListScanner {
 
@@ -109,6 +114,13 @@ public final class MessageListScanner {
      * 巡逻点名只需要「第几行在第几个像素」，名字进去以后再从聊天页标题确认。
      */
     public static List<Item> scanPositions(View decor, int limit) {
+        // 只读位置，**绝对不许读名字**。
+        //
+        // 这个方法会被 FatFishFab 每 3 秒在任何页面上调一次（含会话页）。
+        // 一旦在这里走 scanVirtual，会话页上几百个气泡宿主会各发一次
+        // createAccessibilityNodeInfo 跨进程调用，主线程被拖住几百毫秒 ——
+        // 返回键的 down/up 被拆散，用户看到的就是「进群后按返回没反应、像卡死」。
+        // 要名字请用 scanRows()，它是给「确定在消息页」的调用方准备的。
         List<Item> out = new ArrayList<>();
         ViewGroup list = decor == null ? null : findRowList(decor);
         if (list == null) {
@@ -141,6 +153,25 @@ public final class MessageListScanner {
     /** 这个名字像不像一个真实的会话名（给外面清历史脏数据用）。 */
     public static boolean plausibleName(String name) {
         return nameScore(normalize(name)) >= 2;
+    }
+
+    /**
+     * 读「消息页」每一行的名字 + 未读 + 位置。**只允许在确定是消息页时调用**。
+     *
+     * <p>和 {@link #scanPositions} 的区别：这里会走 {@code scanVirtual}，每个 Flare 宿主
+     * 都要发一次 {@code createAccessibilityNodeInfo} 跨进程调用。消息页只有十几行，
+     * 代价可以接受；会话页有几百个气泡宿主，一次能卡住主线程几百毫秒 ——
+     * 所以绝不能在会话页调它（返回键会被拖断）。
+     */
+    public static List<Item> scanRows(View decor, int limit) {
+        List<Item> out = scanVirtual(decor);
+        if (out.isEmpty()) {
+            out = scanPositions(decor, 0);
+        }
+        if (limit > 0 && out.size() > limit) {
+            return new ArrayList<>(out.subList(0, limit));
+        }
+        return out;
     }
 
     /**
@@ -252,9 +283,12 @@ public final class MessageListScanner {
         if (text.length() < 2 || text.length() > 24) {
             return -1;
         }
-        // 状态/角标类，一律不像群名
+        // 状态/角标/消息摘要类，一律不像群名
         String[] bad = {"在线", "新消息", "条新", "群友", "公告", "未读", "消息",
-                "草稿", "红包", "正在输入", "昨天", "刚刚", "分钟前"};
+                "草稿", "红包", "正在输入", "昨天", "刚刚", "分钟前",
+                // 「A 邀请 B 加入了群聊」「陆小江 赞了你的 2 个作品」这类摘要是整行描述的第一段，
+                // 以前会被当成群名，按群列表里就冒出「^酱宅^❤ 邀请了 angel 加入了群聊」。
+                "邀请", "加入", "赞了", "发来", "拍了拍", "这个会话"};
         for (String word : bad) {
             if (text.contains(word)) {
                 return -1;
@@ -361,6 +395,53 @@ public final class MessageListScanner {
         } catch (Throwable ignored) {
         }
         return out;
+    }
+
+    /**
+     * 一次性探针：把会话行 View 的 tag / contentDescription 打出来。
+     *
+     * <p>目的只有一个：找到「会话 ID 藏在哪个字段」。抖音的列表项通常会把
+     * ConversationModel 挂在 tag 上（或塞进 contentDescription），
+     * 只要能读到，就能一次把「屏幕上这些群名」和「会话 ID」对上。
+     */
+    public static void dumpRowTags(View decor) {
+        try {
+            ViewGroup list = findRowList(decor);
+            if (list == null) {
+                com.doudi.module.util.Logs.add("会话行tag：没找到列表容器");
+                return;
+            }
+            int n = Math.min(8, list.getChildCount());
+            for (int i = 0; i < n; i++) {
+                View child = list.getChildAt(i);
+                if (child == null) {
+                    continue;
+                }
+                Object tag = child.getTag();
+                String tagText;
+                if (tag == null) {
+                    tagText = "null";
+                } else {
+                    String v;
+                    try {
+                        v = String.valueOf(tag);
+                    } catch (Throwable t) {
+                        v = "?";
+                    }
+                    tagText = tag.getClass().getSimpleName() + " = "
+                            + (v.length() > 200 ? v.substring(0, 200) + "…" : v);
+                }
+                com.doudi.module.util.Logs.add("会话行tag#" + i + "：" + tagText);
+                CharSequence cd = child.getContentDescription();
+                if (cd != null && cd.length() > 0) {
+                    String c = cd.toString();
+                    com.doudi.module.util.Logs.add("会话行desc#" + i + "："
+                            + (c.length() > 120 ? c.substring(0, 120) + "…" : c));
+                }
+            }
+        } catch (Throwable t) {
+            com.doudi.module.util.Logs.add("会话行tag探针失败 " + t.getClass().getSimpleName());
+        }
     }
 
     // ---------------- 找列表容器 ----------------

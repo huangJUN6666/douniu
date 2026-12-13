@@ -53,7 +53,29 @@ public final class SettingsEntryHook {
             "com.ss.android.ugc.aweme.setting.ui.DouYinSettingNewVersionActivity",
             "com.ss.android.ugc.aweme.setting.ui.SettingNewVersionActivity",
             "com.ss.android.ugc.aweme.setting.ui.SettingActivity",
+            "com.ss.android.ugc.aweme.setting.ui.SettingsActivity",
+            "com.ss.android.ugc.aweme.setting.SettingActivity",
+            "com.ss.android.ugc.aweme.setting.SettingsActivity",
     };
+
+    /**
+     * 判断一个 Activity 是不是「设置页」。
+     *
+     * <p>不再只比对写死的类名：抖音 41.x 各小版本改过几次设置页类名，
+     * 名单一旦漏一个，用户看到的就是「模块装了但设置里没有抖牛」。
+     * 设置页始终在 {@code setting} 包下、类名必带 {@code Setting}，
+     * 所以按「类名包含 setting」兜底，比精确名单稳。
+     */
+    private static boolean isSettingsPageName(String name) {
+        if (name == null) {
+            return false;
+        }
+        String lower = name.toLowerCase(java.util.Locale.ROOT);
+        if (lower.contains("configactivity")) {
+            return false;
+        }
+        return lower.contains("setting");
+    }
 
     /** 已经挂过布局监听的列表，避免重复注册。 */
     private static final java.util.WeakHashMap<View, Boolean> WATCHED = new java.util.WeakHashMap<>();
@@ -132,6 +154,38 @@ public final class SettingsEntryHook {
         // onCreate 永远不会再触发，所以这里主动去当前 Activity 栈里找一次。
         scheduleTopActivityInject(itemType);
         hookInstrumentation(module, itemType);
+        // 全局兜底：任何 Activity 创建后只要类名像设置页就尝试注入。
+        // 这条不依赖 SETTINGS_ACTIVITIES 名单，41.5 之后设置页再改名也不会丢入口。
+        hookAllActivityCreate(module, itemType);
+    }
+
+    /**
+     * 兜底：hook {@link Activity#onCreate}，覆盖所有 Activity。
+     *
+     * <p>为什么需要它：{@link #SETTINGS_ACTIVITIES} 是精确类名匹配，抖音只要把设置页
+     * 换个类名（41.x 已经改过几代），名单就全落空，而「设置里没有抖牛」在用户看来
+     * 就是「模块没生效」。这里改为按包名/类名特征识别，改名不影响。
+     */
+    private static void hookAllActivityCreate(XposedModule module, Class<?> itemType) {
+        try {
+            Method onCreate = Activity.class.getDeclaredMethod("onCreate", Bundle.class);
+            module.hook(onCreate).intercept((XposedInterface.Chain chain) -> {
+                Object result = chain.proceed();
+                Object self = chain.getThisObject();
+                if (self instanceof Activity) {
+                    Activity activity = (Activity) self;
+                    String name = activity.getClass().getName();
+                    if (isSettingsPageName(name)) {
+                        Log.i(TAG, "全局 onCreate 命中设置页 " + name);
+                        postInject(activity, itemType);
+                    }
+                }
+                return result;
+            });
+            Log.i(TAG, "已挂接 Activity.onCreate 全局兜底");
+        } catch (Throwable t) {
+            Log.w(TAG, "全局 onCreate 兜底安装失败 " + t);
+        }
     }
 
     /**
@@ -148,12 +202,9 @@ public final class SettingsEntryHook {
                 if (arg instanceof Activity) {
                     Activity activity = (Activity) arg;
                     String name = activity.getClass().getName();
-                    for (String candidate : SETTINGS_ACTIVITIES) {
-                        if (candidate.equals(name)) {
-                            Log.i(TAG, "Instrumentation 捕获设置页 resume " + name);
-                            postInject(activity, itemType);
-                            break;
-                        }
+                    if (isSettingsPageName(name)) {
+                        Log.i(TAG, "Instrumentation 捕获设置页 resume " + name);
+                        postInject(activity, itemType);
                     }
                 }
                 return result;
@@ -201,10 +252,8 @@ public final class SettingsEntryHook {
                     continue;
                 }
                 String name = activity.getClass().getName();
-                for (String candidate : SETTINGS_ACTIVITIES) {
-                    if (candidate.equals(name)) {
-                        return (Activity) activity;
-                    }
+                if (isSettingsPageName(name)) {
+                    return (Activity) activity;
                 }
             }
         } catch (Throwable t) {

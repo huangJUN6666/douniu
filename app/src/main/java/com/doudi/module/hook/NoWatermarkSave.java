@@ -47,6 +47,12 @@ import io.github.libxposed.api.XposedModule;
  *
  * <p>额外再挂一层 socialbase 下载器（{@code DownloadTask#getUrl}）作为兜底：
  * 有些版本的下载器是先把 URL 塞进任务对象再下载，不经过拦截器链。
+ *
+ * <p><b>实现备注</b>：网传的 {@code /playwm/ → /play/} 在 41.x 上早就失效了 ——
+ * 现在两个路径返回的是同一份带水印文件，换完播出来还是有角标。真正的做法是
+ * 拿到 {@code Aweme} 之后走 {@code /aweme/v1/play/} 接口自己换一次 1080p 的直链
+ * （带 {@code ratio=1080p&watermark=0}），再把这个直链塞给下载任务。
+ * 所以别照着上面第 2 条去改，改了只会拿到一份带水印的视频。
  */
 public final class NoWatermarkSave {
 

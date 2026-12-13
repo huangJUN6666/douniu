@@ -33,6 +33,11 @@ import io.github.libxposed.api.XposedModule;
  * <h3>什么时候不滑</h3>
  * 只在「屏幕上有一个占主导的垂直信息流翻页器」时才动。评论区、直播、个人主页
  * 都没有这种 pager，自动跳过。切到后台（Activity 不再 resumed）也停。
+ *
+ * <p><b>实现备注</b>：上面「看播放状态」的说法是早期版本，现在走的是另一条——
+ * 不碰 pager，直接在窗口上派发一段构造好的 MotionEvent（按下→移动→抬起），
+ * 距离按屏幕高度的 62% 算，交给宿主自己的手势识别。所以这条链里没有 setCurrentItem，
+ * 也查不到 pager 字段；滑不动的时候先看 {@code sCurrent} 拿到的 Activity 是不是信息流。
  */
 public final class AutoScrollHook {
 

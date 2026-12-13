@@ -9,13 +9,20 @@ import io.github.libxposed.api.XposedModuleInterface.PackageReadyParam;
 /**
  * 抖牛 - 抖音增强模块入口（libxposed API 102）。
  *
- * 支持两个宿主：抖音（com.ss.android.ugc.aweme）和抖音极速版
+ * <p>支持两个宿主：抖音（com.ss.android.ugc.aweme）和抖音极速版
  * （com.ss.android.ugc.aweme.lite）。两者是同一套代码裁剪出来的包，
  * 类名结构基本一致，但极速版功能少 —— 所以这里按宿主分级安装：
- * 极速版只装核心（面板 / 红包 / 转账 / 相册），跳过依赖正式版特有类的重模块。
+ * 极速版只装核心（面板 / 红包 / 转账 / 相册 / 骰子），跳过依赖正式版特有类的重模块。
  *
  * <p><b>关于混淆</b>：入口类名可以随便改。框架是扫 dex 里所有 XposedModule 子类来定位入口的，
  * java_init.list 只是给旧版 Vector 兜底，改不改都不影响加载。
+ *
+ * <h3>2026-12-06 结构清理</h3>
+ * 原来这里有三套并存的开关：面板功能开关（只管干活）、{@code hook_stage}（按顺序切段）、
+ * {@code doudi_skip}（按名字跳过）。后两套各自七十多行、五个提前 return 点，
+ * 把安装顺序切得七零八落，排查「哪个钩子把宿主搞坏」还得改代码重装。
+ * 现在统一收敛到 {@link com.doudi.module.hook.Features}：默认全关，要点名打开，
+ * 这里只剩一条顺序清晰的安装清单。
  */
 public final class DouDiModule extends XposedModule {
 
@@ -25,8 +32,8 @@ public final class DouDiModule extends XposedModule {
     public static final String PKG_DOUYIN = "com.ss.android.ugc.aweme";
     /** 抖音极速版 */
     public static final String PKG_LITE = "com.ss.android.ugc.aweme.lite";
-    /** 兼容旧引用 */
-    public static final String TARGET_PACKAGE = PKG_DOUYIN;
+    /** 抖音火山版 */
+    public static final String PKG_HUOSHAN = "com.ss.android.ugc.live";
 
     /** 当前注入的宿主包名；面板、日志目录、版本号都要用真实值，不能写死。 */
     private static volatile String sPackage = PKG_DOUYIN;
@@ -45,16 +52,31 @@ public final class DouDiModule extends XposedModule {
         return sPackage;
     }
 
-    // 极速版和正式版走两套独立的 hook 表，由下面的 LITE_ONLY 白名单决定；
-    // 这里的包名比较只用于日志前缀，别拿它当功能开关。
     /** 是否抖音极速版。 */
     public static boolean isLite() {
         return PKG_LITE.equals(sPackage);
     }
 
+    /** 是否抖音火山版。 */
+    public static boolean isHuoshan() {
+        return PKG_HUOSHAN.equals(sPackage);
+    }
+
+    /**
+     * 是否「裁剪版宿主」：极速版和火山版都是从正式版裁出来的，
+     * 两者都缺正式版特有的一些类（内容过滤 / 语音转发 / 保存类）。
+     *
+     * <p>区别只在少数功能：刷金币任务页、看广告只有极速版有，火山版没有，
+     * 所以那些地方仍然用 {@link #isLite()} 单独判断。
+     */
+    public static boolean isCoreHost() {
+        return isLite() || isHuoshan();
+    }
+
     /** 是否本模块支持的宿主。 */
     public static boolean isTarget(String packageName) {
-        return PKG_DOUYIN.equals(packageName) || PKG_LITE.equals(packageName);
+        return PKG_DOUYIN.equals(packageName) || PKG_LITE.equals(packageName)
+                || PKG_HUOSHAN.equals(packageName);
     }
 
     /** 版本闸门的「只记一次」标记：每个进程第一次对不上时写一条就够。 */
@@ -125,7 +147,13 @@ public final class DouDiModule extends XposedModule {
 
     @Override
     public void onPackageReady(PackageReadyParam param) {
-        if (!isTarget(param.getPackageName()) || !param.isFirstPackage()) {
+        if (!isTarget(param.getPackageName())) {
+            return;
+        }
+        if (!param.isFirstPackage()) {
+            // 之前这两件事写在一个 if 里，被挡掉时一行日志都没有，
+            // 现场排查「模块明明勾了却没反应」根本看不出是这里 return 的。
+            Log.i(TAG, "非首次就绪，跳过 pkg=" + param.getPackageName());
             return;
         }
 
@@ -158,6 +186,13 @@ public final class DouDiModule extends XposedModule {
         }
         if (!codeKnown && GATE_LOGGED.compareAndSet(false, true)) {
             com.doudi.module.util.Logs.add("读不到宿主版本号，按放行处理（版本闸门未生效）");
+        } else if (codeKnown && GATE_LOGGED.compareAndSet(false, true)) {
+            // 成功路径也留一行：换机后排查第一眼看的就是「模块到底认没认出这个版本」。
+            com.doudi.module.util.Logs.add("宿主版本：v" + versionNameOf(param)
+                    + " (" + hostCode + ")"
+                    + (com.doudi.module.hook.VersionGate.probed(
+                            param.getPackageName(), hostCode)
+                            ? " 实测支持" : " 41.x 兼容放行"));
         }
 
         if (!INSTALLED.compareAndSet(false, true)) {
@@ -166,232 +201,421 @@ public final class DouDiModule extends XposedModule {
         }
         sPackage = param.getPackageName();
         boolean lite = isLite();
-        Log.i(TAG, "命中宿主 " + sPackage + (lite ? "（极速版）" : "") + "，开始安装功能");
+        boolean coreOnly = isCoreHost();
+        Log.i(TAG, "命中宿主 " + sPackage
+                + (lite ? "（极速版）" : (isHuoshan() ? "（火山版）" : "")) + "，开始安装功能");
+
+        // 会话大肥鱼维护中：把两个开关在地层上直接关掉，
+        // 这样老安装（配置里还是「开」）也不会在后台继续接话。
+        if (Config.groupReplyFixing()) {
+            try {
+                Config.putBooleanFor(Config.KEY_FATFISH_GROUP_REPLY, false);
+                Config.putBooleanFor(Config.KEY_SESSION_PATROL, false);
+                com.doudi.module.hook.SessionPatrol.stop();
+            } catch (Throwable t) {
+                Log.w(TAG, "停用会话大肥鱼失败", t);
+            }
+        }
+
+        // 返回键探针：只打日志，不改行为。
+        try {
+            installBackProbe(param.getClassLoader());
+        } catch (Throwable t) {
+            Log.w(TAG, "返回探针安装失败", t);
+        }
+
+        // 授权探针：只记录状态，不拦任何功能。
+        // native 实现缺失时 LicenseGuard 自动降级为「已通过」，不会影响宿主。
+        try {
+            com.doudi.module.guard.LicenseGuard.touch();
+            com.doudi.module.guard.AntiTamper.probe();
+        } catch (Throwable t) {
+            Log.w(TAG, "guard 初始化失败", t);
+        }
 
         // 上报「已激活」心跳：模块 App 首页靠这个时间戳判断模块是否真的跑起来了。
-        // 模块 App 读不到抖音进程，只能让这边主动写一笔回来。
         reportAlive(param.getPackageName());
 
-        // ---------- 两个宿主都装：面板入口、红包、转账、相册回传 ----------
+        // 功能总闸：默认全开；文件存在时以文件为准（可写 none 或只列几个 id 收窄）。
+        // 换机/新装设备上没有这个文件是常态，不能再按「全关」处理，否则连入口都不出现。
+        com.doudi.module.util.Logs.add(com.doudi.module.hook.Features.report());
+
+        // IM 库结构探针（一次性，只读）：借宿主已解密的 SQLiteDatabase
+        // 把真实表名/列名 dump 出来，用来写「全量群识别」的查询。
+        // 只跑一次、只读，不改任何数据。
         try {
-            com.doudi.module.hook.SettingsEntryHook.install(this, param.getClassLoader());
+            // 不做进程判断：每个进程各挂一次，探针内部有 dumped 闸只在拿到库后跑一轮。
+            // 子进程没有 IM 库时会自然什么都不 dump，日志里按「库路径」一眼能分。
+            com.doudi.module.hook.ImSchemaProbe.install(this);
         } catch (Throwable t) {
-            Log.e(TAG, "设置页入口安装失败", t);
+            Log.w(TAG, "IM探针安装失败", t);
         }
 
-        try {
-            com.doudi.module.hook.RedPacketHook.install(this, param);
-        } catch (Throwable t) {
-            Log.e(TAG, "红包功能安装失败", t);
+        // 消息落库监听：**无条件挂**，不受功能闸门影响。
+        // 它是「群来消息了没有」最稳的识别点（界面那条 getMsgType/setContent 在 41.5
+        // 上实测拿不到后台消息）；挂在功能闸门里一旦闸门判定不如预期，
+        // 表现就是「开了群一条不回，日志里连一行都没有」，极难查。
+        install("消息库监听", () -> com.doudi.module.hook.ImDbWatcher.install(this));
+
+        // 当前 Activity 追踪：群回复、群巡逻、红包、远程指令、面板命令都要用它。
+        // 原来这份职责在 FatFishHook 的 onResume 钩子里，自动刷链路删掉后单独抽了出来。
+        install("页面切换追踪", () -> com.doudi.module.hook.ActivityTracker.install(
+                this, com.doudi.module.hook.ActivityTracker.hostResumeActions()));
+
+        // WCDB 那条路：抖音 IM 用的是 com.tencent.wcdb.compat.SQLiteDatabase，
+        // 和系统 SQLiteDatabase 没有继承关系，上面那个监听一条 im_conversation 都读不到。
+        // 会话 ID / 群名只能从这里拿。
+        install("WCDB 会话库", () -> com.doudi.module.hook.ImWcdb.install(this, param.getClassLoader()));
+
+        // ---------- 两个宿主都装 ----------
+        if (on(com.doudi.module.hook.Features.ENTRY)) {
+            install("设置页入口", () -> {
+                com.doudi.module.hook.SettingsEntryHook.install(this, param.getClassLoader());
+            });
         }
 
-        try {
-            com.doudi.module.hook.TransferHook.install(this, param);
-        } catch (Throwable t) {
-            Log.e(TAG, "转账功能安装失败", t);
+        if (on(com.doudi.module.hook.Features.RED)) {
+            install("红包", () -> com.doudi.module.hook.RedPacketHook.install(this, param));
         }
 
-        try {
-            com.doudi.module.hook.PickerHook.install(this, param.getClassLoader());
-        } catch (Throwable t) {
-            Log.e(TAG, "相册回传安装失败", t);
+        if (on(com.doudi.module.hook.Features.TRANSFER)) {
+            install("转账", () -> com.doudi.module.hook.TransferHook.install(this, param));
+        }
+
+        if (on(com.doudi.module.hook.Features.PICKER)) {
+            install("相册回传", () -> {
+                com.doudi.module.hook.PickerHook.install(this, param.getClassLoader());
+            });
         }
 
         // 聊天增强：防撤回挂在 Message#isRecalled 上，两个包模型类同名，通用。
         // 内部每个子功能都单独 try/catch，极速版缺的类会自动跳过。
-        try {
-            com.doudi.module.hook.ChatTweaks.install(this, param);
-        } catch (Throwable t) {
-            Log.e(TAG, "聊天增强安装失败", t);
+        if (on(com.doudi.module.hook.Features.CHAT)) {
+            install("聊天增强", () -> com.doudi.module.hook.ChatTweaks.install(this, param));
         }
 
         // ---------- 刷金币：两个宿主都装 ----------
-        try {
-            com.doudi.module.hook.AutoScrollHook.install(this, param.getClassLoader());
-        } catch (Throwable t) {
-            Log.e(TAG, "自动刷视频安装失败", t);
+        if (on(com.doudi.module.hook.Features.AUTOSCROLL)) {
+            install("自动刷视频", () -> {
+                com.doudi.module.hook.AutoScrollHook.install(this, param.getClassLoader());
+            });
         }
 
-        // 广告模式：信息流里只刷广告，命中 0.01 就停住看完并记录。
-        // 只挂轮询不 hook 方法，两个宿主都能用。
-        try {
-            com.doudi.module.hook.AdModeHook.install(this);
-        } catch (Throwable t) {
-            Log.e(TAG, "广告模式安装失败", t);
+        // 广告模式已下线（2026-12-06）：面板入口和「0.01 广告记录」一起去掉，
+        // hook 也不再安装。AdModeHook 的代码保留，方便以后需要时接回来。
+        // if (on(com.doudi.module.hook.Features.ADMODE)) {
+        //     install("广告模式", () -> com.doudi.module.hook.AdModeHook.install(this));
+        // }
+
+        // 自动领金币只有极速版有这套任务页。正式版装了也不激活，
+        // 免得在正式版上乱点任务入口。
+        if (lite && on(com.doudi.module.hook.Features.COIN)) {
+            install("自动领金币", () -> {
+                com.doudi.module.hook.CoinTaskHook.install(this, param.getClassLoader(), sourceDir(param));
+            });
         }
 
-        // 自动领金币 / 看广告赚金币只有极速版有这套任务页。
-        // 正式版装了也不激活，免得在正式版上乱点任务入口。
-        if (lite) {
-            try {
-                com.doudi.module.hook.CoinTaskHook.install(this, param.getClassLoader(),
-                        param.getApplicationInfo() == null ? null : param.getApplicationInfo().sourceDir);
-            } catch (Throwable t) {
-                Log.e(TAG, "自动领金币安装失败", t);
+        // 后台直发评论：解析 CommentPublishRequest 并挂上成功/失败回调探针。
+        // 提交返回 true 只代表「请求被接受」，真结果在 LJIJI/LJIJ 回调里 ——
+        // 不挂这两个，日志看着全绿，评论可能一条都没上墙。
+        install("直发评论", () -> {
+            final ClassLoader cl = param.getClassLoader();
+            if (!com.doudi.module.hook.CommentSender.init(cl,
+                    param.getApplicationInfo().sourceDir)) {
+                return;
             }
-        } else {
-            Log.i(TAG, "正式版：跳过自动领金币 / 看广告（仅极速版）");
-        }
-
-        // 大肥鱼：AI 按人设决定每个视频看多久，和上面两个刷金币功能互斥
-        try {
-            com.doudi.module.hook.FatFishHook.install(this, param.getClassLoader());
-        } catch (Throwable t) {
-            Log.e(TAG, "大肥鱼安装失败", t);
-        }
-
-        // 余额伪装两个宿主都装：
-        // 极速版的钱包页也是 Lynx 模板（caijing_lynx_wallet_home_v4），
-        // 走的是同一套 Canvas#drawText + 覆盖层，没有依赖正式版特有的类。
-        // 之前跟着「极速版到此为止」一起被 return 掉了，表现就是「极速版伪装没效果」。
-        try {
-            com.doudi.module.hook.BalanceMask.install(this, param);
-        } catch (Throwable t) {
-            Log.e(TAG, "余额伪装安装失败", t);
-        }
-
-        // 一次性清掉被污染过的会话名缓存（之前把页面标题写成了会话名，
-        // 导致列表里一堆同名）。清完让用户重新积累。
-        try {
-            if (!com.doudi.module.Config.bool("seen_cleared_1201", false)) {
-                com.doudi.module.Config.putStringFor(
-                        com.doudi.module.Config.KEY_FATFISH_SEEN, "[]");
-                com.doudi.module.Config.putBooleanFor("seen_cleared_1201", true);
+            java.lang.reflect.Method ok = com.doudi.module.hook.CommentSender.successCallback();
+            java.lang.reflect.Method bad = com.doudi.module.hook.CommentSender.failureCallback();
+            // 真实提交观察：抖音自己发评论时把完整模型打出来。
+            // 服务器只回 error_code=5 不说是哪个参数，靠这一行对比才能定位。
+            java.lang.reflect.Method submit = com.doudi.module.hook.CommentSender.submitMethod();
+            if (submit != null) {
+                hook(submit).intercept((io.github.libxposed.api.XposedInterface.Chain chain) -> {
+                    com.doudi.module.util.Logs.add("直发评论：真实提交 "
+                            + com.doudi.module.hook.CommentSender.dumpModel(chain.getArg(0)));
+                    boolean mine = false;
+                    try {
+                        mine = com.doudi.module.hook.CommentSender.matchSubmit(chain.getArg(0));
+                    } catch (Throwable ignored) {
+                    }
+                    // 一级评论保险丝：这条是我方登记的、且本轮不是「故意回复」，
+                    // 就把模型里的父评论抹掉 —— 抖音照样发得出去，但服务端记成一级评论。
+                    if (mine && !com.doudi.module.hook.CommentSender.keepReply()) {
+                        try {
+                            String cut = com.doudi.module.hook.CommentSender
+                                    .stripReplyTarget(chain.getArg(0));
+                            com.doudi.module.util.Logs.add(cut.isEmpty()
+                                    ? "一级评论保险丝：模型里本来就没有父评论"
+                                    : "一级评论保险丝：已抹掉父评论字段 " + cut);
+                        } catch (Throwable t) {
+                            com.doudi.module.util.Logs.add("一级评论保险丝：抹除失败 "
+                                    + t.getClass().getSimpleName());
+                        }
+                    }
+                    return chain.proceed();
+                });
             }
-        } catch (Throwable ignored) {
-        }
+            if (ok != null) {
+                hook(ok).intercept((io.github.libxposed.api.XposedInterface.Chain chain) -> {
+                    Object resp = chain.getArg(0);
+                    String detail = "";
+                    try {
+                        if (resp != null) {
+                            Object code = resp.getClass().getField("status_code").get(resp);
+                            Object comment = resp.getClass().getField("comment").get(resp);
+                            Object cid = comment == null ? null
+                                    : comment.getClass().getField("cid").get(comment);
+                            detail = " code=" + code + " cid=" + cid;
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                    com.doudi.module.util.Logs.add("直发评论：宿主回调 成功" + detail);
+                    try {
+                        com.doudi.module.hook.CommentSender.noteOk();
+                    } catch (Throwable ignored) {
+                    }
+                    return chain.proceed();
+                });
+            }
+            if (bad != null) {
+                hook(bad).intercept((io.github.libxposed.api.XposedInterface.Chain chain) -> {
+                    Object err = chain.getArg(0);
+                    StringBuilder sb = new StringBuilder("直发评论：宿主回调 失败 ");
+                    if (err == null) {
+                        sb.append("（异常为 null）");
+                    } else {
+                        sb.append(err.getClass().getSimpleName());
+                        String[] getters = {"getErrorCode", "getErrorMsg", "getPrompt", "getMessage"};
+                        for (String g : getters) {
+                            try {
+                                Object v = err.getClass().getMethod(g).invoke(err);
+                                if (v != null && !"".equals(String.valueOf(v))) {
+                                    sb.append(" ").append(g.replace("get", "")).append("=").append(v);
+                                }
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    }
+                    com.doudi.module.util.Logs.add(sb.toString());
+                    try {
+                        com.doudi.module.hook.CommentSender.noteFail();
+                    } catch (Throwable ignored) {
+                    }
+                    return chain.proceed();
+                });
+            }
+        });
 
-        // 清掉测试期残留的群名单。
-        //
-        // 注意时机：onPackageReady 阶段 Application 往往还没建好，
-        // Config.prefs() 这时拿到的是框架的只读缓存，写进去等于没写
-        // （上一次就是这么「清了但没清掉」的）。所以延后到配置真正可用再动手，
-        // 并且走 setFatFishSessionAllow —— 它会连带把总开关一起关掉。
-        new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> {
+        // 大肥鱼：2026-12-12 按需求下线「自动刷视频 / 自动点赞 / 自动评论」整条链路
+        // （FatFishHook 已删除，面板上的三个开关一起移除）。
+        // 会话大肥鱼（群回复）不受影响，仍然由 FATFISH 总闸控制桌宠和巡逻。
+        if (on(com.doudi.module.hook.Features.FATFISH)) {
+            // 大肥鱼主体：自动刷视频 / 自动点赞 / 自动评论（2026-12-13 恢复）。
+            //
+            // 2026-12-12 曾按「抖音卡」的理由把这段整条删掉，但当时定位到的真正热点
+            // 不是这里，而是判定链在主线程反复扫整棵 View 树（评论面板判定每 250ms
+            // 四遍全树，换视频时还有 5~6 遍）。现在画面/顶栏判定加了缓存与结构兜底，
+            // 所以恢复它不会把老问题带回来。
+            install("大肥鱼", () -> com.doudi.module.hook.FatFishHook.install(
+                    this, param.getClassLoader()));
+
+            // 消息页卡通桌宠：恢复（2026-12-06 21:54，用户要求）。
+            //
+            // 现在的实现是重写过的安全版，和当年拖死返回键那版不是同一份代码：
+            //   • 用 PopupWindow，不往 decorView 里 addView；
+            //   • setFocusable(false) + 反射关掉 mTouchModal —— 不抢焦点、不拦手势返回；
+            //   • **不挂 OnGlobalLayout**（旧版就是它每来一条消息遍历整棵树，主线程被占住）；
+            //   • 只在消息列表页出现，会话页一次都不判、不加任何 View。
+            install("大肥鱼桌宠", () -> com.doudi.module.hook.FatFishFab.install());
+
+            // 返回键探针：只记录 BACK 有没有到 Activity、宿主返回了什么。
+            // 用来定性「进群后返回失灵」到底是窗口层、分发层还是 fragment 栈的问题。
+            install("返回键探针", () -> com.doudi.module.hook.KeyProbe.install(this));
+
+            // 聊天页悬浮按钮已删除（2026-12-06 21:52，用户要求）。
+            //
+            // 它每隔 3 秒判定一次「是不是聊天页」，是就在右侧挂一个「牛」字
+            // PopupWindow。用户不需要这个入口 —— 会话大肥鱼统一在
+            // 「消息界面 → 面板 → 会话大肥鱼 → 全部群」里按群设置。
+            //
+            // 巡逻不受影响：{@code SessionPatrol.syncWithConfig()} 的启动入口还有
+            // FatFishHook 的页面切换监听和面板拨开关两处，不依赖这个 tick。
+            // 这里调一次 stop()，保证已经有旧进程跑起来的话立刻把窗口摘掉。
             try {
-                // 一次性迁移已经全部撤掉：它们会在 prefs 被重写后重新触发，
-                // 把用户辛苦选好的群名单和开关又清空一次 —— 表现就是
-                // 「自动回复又失效了」。这种偷偷改用户设置的东西一律不留。
-                // ② 每次启动都校验这条不变式：名单为空 = 一个群都不回，总开关必须是 false。
-                // 不校验的话会被 legacy 缓存回灌成 true（seedFromLegacy），
-                // 表现就是「明明清空了，它又开始在群里说话」。
-                if (!com.doudi.module.Config.fatFishReplyAll()
-                        && com.doudi.module.Config.fatFishSessionAllow().isEmpty()
-                        && com.doudi.module.Config.fatFishGroupReply()) {
-                    // 以前这里会把总开关直接关掉，用户看到的是「我刚打开大肥鱼，过几秒它自己关了」。
-                    // 现在「名单为空」本身就已经保证一个群都不回（回复链路里有这个判断），
-                    // 再偷偷改用户设置纯属添乱 —— 只记一条日志。
-                    com.doudi.module.util.Logs.add(
-                            "大肥鱼：群名单为空，当前不会在任何群回复（总开关保持用户设置）");
-                }
+                com.doudi.module.hook.ChatFab.stop();
             } catch (Throwable ignored) {
             }
-        }, 4000L);
-
-        // 大肥鱼桌宠：WindowManager 独立窗口 + 零扫描 + 常驻。
-        // 之前卡顿的根因是日志同步写盘（已改异步），跟悬浮窗无关，所以重新启用。
-        // 现在它不碰抖音的视图树、不做任何页面检测，后台开销为零；
-        // 长按 0.7 秒可隐藏，点击进「会话大肥鱼」设置。
-        try {
-            com.doudi.module.hook.FatFishFab.install(this);
-        } catch (Throwable t) {
-            Log.e(TAG, "大肥鱼桌宠安装失败", t);
+            // install("会话大肥鱼按钮", () -> com.doudi.module.hook.ChatFab.install());
         }
 
-        // 数据层探针两个宿主都要装：只读不改，用来确认金额字段是从哪个
-        // 数据通道（LynxView#updateData / TemplateData / 钱包接口）进渲染引擎的。
-        // 一旦确认，就可以在数据层直接改值，彻底不用像素覆盖。
-        try {
-            com.doudi.module.hook.LynxDataProbe.install(this, param.getClassLoader());
-        } catch (Throwable t) {
-            com.doudi.module.util.Logs.add("Lynx 探针安装失败 " + t);
+        // 余额伪装两个宿主都装：极速版的钱包页也是 Lynx 模板，
+        // 走的是同一套 Canvas#drawText + 覆盖层，没有依赖正式版特有的类。
+        if (on(com.doudi.module.hook.Features.BALANCE)) {
+            install("余额伪装", () -> com.doudi.module.hook.BalanceMask.install(this, param));
         }
 
-        // ---------- 极速版到此为止：下面都依赖正式版特有类 ----------
-        // 骰子选择器两版都装。
-        // 之前它被放在下面的 lite 分支里一刀切跳过，表现就是「极速版长按骰子没反应」——
-        // 不是适配不上，是压根没安装。骰子气泡的识别靠 contentDescription，
+        // 骰子选择器两版都装。骰子气泡的识别靠 contentDescription，
         // 极速版若文案不同会自然失效，但不会影响聊天本身。
-        try {
-            com.doudi.module.hook.DicePicker.install(this, param);
-        } catch (Throwable t) {
-            Log.e(TAG, "骰子选择器安装失败", t);
+        if (on(com.doudi.module.hook.Features.DICE)) {
+            install("骰子选择器", () -> com.doudi.module.hook.DicePicker.install(this, param));
         }
 
-        // Lynx 文本探针：正式版给钱包页的资产伪装用，极速版给「赚钱任务」页用
-        // ——那一页整页是 Lynx 渲染的，View 树是空的，找按钮只能靠它。
-        // 所以必须在极速版的 return 之前装，否则极速版的金币任务永远点不到。
-        try {
-            com.doudi.module.hook.LynxTextProbe.install(this, param.getClassLoader());
-        } catch (Throwable t) {
-            Log.e(TAG, "Lynx 文本探针安装失败", t);
+        // Lynx 文本探针：给「赚钱任务」页和钱包页找按钮用（那一页整页是 Lynx 渲染的，
+        // View 树是空的）。它不是独立功能，只在需要它的功能开启时才装。
+        if (lite && on(com.doudi.module.hook.Features.COIN)) {
+            install("Lynx 文本探针", () -> {
+                com.doudi.module.hook.LynxTextProbe.install(this, param.getClassLoader());
+            });
         }
 
-        if (lite) {
-            Log.i(TAG, "极速版：跳过内容过滤 / 语音转发");
+        // ---------- 火山版 / 极速版：公共能力到此为止，下面都依赖正式版特有类 ----------
+        //
+        // ★ 2026-12-13 用户反馈：「沉浸式播放对火山版没效果，正式版正常」。
+        // 根因就在下面这个 return —— 火山版和极速版走 coreOnly 分支，
+        // 连「视频页增强」都不装，所以沉浸播放和发布时间浮层在那里等于不存在。
+        // 但 VideoTweaks 只用 Android 原生 API + View 树（没有 Class.forName、
+        // 不碰 Aweme / Comment 等正式版专有模型），换宿主照样能用，没理由不装。
+        // 所以先把它单独放行，再走各自的精简收尾。
+        // 只在精简宿主里放行；正式版继续走下面原来那条（别装两遍）。
+        if (coreOnly && on(com.doudi.module.hook.Features.VIDEO)) {
+            install("视频页增强（" + (lite ? "极速版" : "火山版") + "）",
+                    () -> com.doudi.module.hook.VideoTweaks.install(this));
+        }
+        // ★ 2026-12-13 用户反馈：「极速版的视频保存功能没生效，只有正式版的生效」。
+        // 和上面沉浸播放是同一个病根 —— 这个 return 把保存类也一起挡了。
+        // 复核过依赖：NoWatermarkSave 全靠 DexKit 字符串反查 + Class.forName 动态定位
+        // （没有写死 Aweme/Comment 等正式版专有类），ShareSaveBypass 纯 View 层，
+        // VideoSaver 纯反射 + 网络请求，三者换宿主都能跑，没理由不装。
+        // 只放行这三项；内容过滤 / 语音转发仍留在下面（它们真的依赖正式版 IM 模型）。
+        if (coreOnly) {
+            String tag = lite ? "极速版" : "火山版";
+            if (on(com.doudi.module.hook.Features.NO_WM)) {
+                install("无水印保存（" + tag + "）", () -> {
+                    com.doudi.module.hook.NoWatermarkSave.install(
+                            this, param.getClassLoader(), sourceDir(param));
+                });
+            }
+            if (on(com.doudi.module.hook.Features.SHARE)) {
+                install("分享面板保存（" + tag + "）", () -> {
+                    com.doudi.module.hook.ShareSaveBypass.install(this, param.getClassLoader());
+                });
+            }
+            if (on(com.doudi.module.hook.Features.COMMENT_SAVE)) {
+                install("评论图片保存（" + tag + "）", () -> {
+                    com.doudi.module.hook.CommentImageSave.install(this, param.getClassLoader());
+                });
+            }
+            Log.i(TAG, tag + "：跳过内容过滤 / 语音转发");
+            reportAlive(param.getPackageName());
             return;
         }
 
-        try {
-            // 视频页显示类功能：沉浸播放、发布时间／发布地浮层。
-            com.doudi.module.hook.VideoTweaks.install(this);
-        } catch (Throwable t) {
-            Log.e(TAG, "视频页增强安装失败", t);
+        // 视频页显示类功能：沉浸播放、发布时间／发布地浮层。
+        if (on(com.doudi.module.hook.Features.VIDEO)) {
+            install("视频页增强", () -> com.doudi.module.hook.VideoTweaks.install(this));
         }
 
-        try {
-            com.doudi.module.hook.FeedFilter.install(this, param.getClassLoader());
-        } catch (Throwable t) {
-            Log.e(TAG, "内容过滤安装失败", t);
+        boolean filterOn = on(com.doudi.module.hook.Features.FILTER);
+        if (filterOn) {
+            install("内容过滤", () -> {
+                com.doudi.module.hook.FeedFilter.install(this, param.getClassLoader());
+            });
         }
 
-        try {
-            com.doudi.module.hook.VoiceForwardHook.install(this, param.getClassLoader());
-        } catch (Throwable t) {
-            Log.e(TAG, "语音转发安装失败", t);
+        if (on(com.doudi.module.hook.Features.VOICE)) {
+            install("语音转发", () -> {
+                com.doudi.module.hook.VoiceForwardHook.install(this, param.getClassLoader());
+            });
         }
 
-        try {
-            // 评论区图片保存（无水印）：只换「下载地址」的取值，不改评论数据。
-            com.doudi.module.hook.CommentImageSave.install(this, param.getClassLoader());
-        } catch (Throwable t) {
-            Log.e(TAG, "评论图片保存安装失败", t);
+        // 评论区图片保存（无水印）：只换「下载地址」的取值，不改评论数据。
+        if (on(com.doudi.module.hook.Features.COMMENT_SAVE)) {
+            install("评论图片保存", () -> {
+                com.doudi.module.hook.CommentImageSave.install(this, param.getClassLoader());
+            });
         }
 
-        try {
-            // 无水印保存视频：放开作者的下载限制 + 把下载地址里的 /playwm/ 换成 /play/。
-            // 下载和写相册还是抖音自己做，我们只动「能不能存」和「从哪存」。
-            com.doudi.module.hook.NoWatermarkSave.install(this, param.getClassLoader(),
-                    param.getApplicationInfo().sourceDir);
-        } catch (Throwable t) {
-            Log.e(TAG, "无水印保存视频安装失败", t);
+        // 无水印保存视频：放开作者的下载限制 + 把下载地址里的 /playwm/ 换成 /play/。
+        // 下载和写相册还是抖音自己做，我们只动「能不能存」和「从哪存」。
+        if (on(com.doudi.module.hook.Features.NO_WM)) {
+            install("无水印保存", () -> {
+                com.doudi.module.hook.NoWatermarkSave.install(this, param.getClassLoader(), sourceDir(param));
+            });
         }
 
-        com.doudi.module.util.Logs.add("分享面板保存：准备安装 v"                + com.doudi.module.BuildConfig.VERSION_CODE);
-        try {
-            // 做法是在那一项上盖一层自己的可点区域，不动抖音的面板数据。
-            com.doudi.module.hook.ShareSaveBypass.install(this, param.getClassLoader());
-        } catch (Throwable t) {
-            // 这里必须写进文件日志：Logs.error 只打 logcat，很容易被刷掉，
-            // 之前就是因此一直看不出「安装其实失败了」。
-            com.doudi.module.util.Logs.add("分享面板保存：安装异常 "
-                    + t.getClass().getSimpleName() + ' ' + t.getMessage());
+        // 分享面板保存：在那一项上盖一层自己的可点区域，不动抖音的面板数据。
+        if (on(com.doudi.module.hook.Features.SHARE)) {
+            install("分享面板保存", () -> {
+                com.doudi.module.hook.ShareSaveBypass.install(this, param.getClassLoader());
+            });
         }
 
-        try {
-            // 广告拦截：在信息流响应回调里把广告剔出去，广告根本不进列表。
-            // 原来那套「渲染出来后划走」还留着，作为响应层没接管时的兜底。
-            com.doudi.module.hook.FeedAdBlock.install(this, param.getClassLoader(),
-                    param.getApplicationInfo().sourceDir);
-        } catch (Throwable t) {
-            com.doudi.module.util.Logs.add("广告拦截安装失败 "
-                    + t.getClass().getSimpleName() + ' ' + t.getMessage());
+        // 广告拦截：在信息流响应回调里把广告剔出去，广告根本不进列表。
+        if (on(com.doudi.module.hook.Features.ADBLOCK)) {
+            install("广告拦截", () -> {
+                com.doudi.module.hook.FeedAdBlock.install(this, param.getClassLoader(), sourceDir(param));
+            });
+        }
+
+        // 短剧去广告：播放页贴片广告位 + 激励视频倒计时，信息流里的短剧广告卡片复用
+        // 内容过滤的取数/滑动通道。用户可能只开了短剧、没开内容过滤 —— 那种情况下
+        // FeedFilter 根本没装，snapshot() 永远拿不到当前作品，信息流那半截就是哑的。
+        // 这里补装一次：所有开关都关时它自己的轮询会空转 60 拍后停，开销可忽略。
+        if (on(com.doudi.module.hook.Features.DRAMA_AD)) {
+            if (!filterOn) {
+                install("短剧取数通道", () -> {
+                    com.doudi.module.hook.FeedFilter.install(this, param.getClassLoader());
+                });
+            }
+            install("短剧去广告", () -> {
+                com.doudi.module.hook.DramaAdBlock.install(
+                        this, param.getClassLoader(), sourceDir(param));
+            });
         }
 
         // hook 全部装完时 Application 一定已经起来了，这里补发一次心跳。
         // 开头那次发在 onPackageReady 最前面，冷启动慢的机型经常 30 秒都拿不到
         // Context，超时后就再也不发了，模块 App 于是一直显示「未激活」。
         reportAlive(param.getPackageName());
+    }
+
+    /**
+     * 功能总闸判定 + 日志。名字写进日志，方便对照 doudi_features.txt。
+     *
+     * <p><b>临时脚手架</b>：这套总闸只在「逐个功能回归测试」期间用。
+     * 测试和修复做完之后，把这个方法体改成 {@code return true;} 再删掉
+     * {@link com.doudi.module.hook.Features}，所有功能就回到各自面板开关控制 ——
+     * 改动只有这一行，安装顺序和异常隔离都不用动。
+     */
+    private boolean on(String id) {
+        boolean enabled = com.doudi.module.hook.Features.on(id);
+        if (enabled) {
+            Log.i(TAG, "启用功能：" + id);
+        }
+        return enabled;
+    }
+
+    /** 统一的安装包装：任何异常都只影响自己，绝不打断后面的功能。 */
+    private void install(String label, Runnable body) {
+        try {
+            body.run();
+        } catch (Throwable t) {
+            Log.e(TAG, label + "安装失败", t);
+            // 必须写文件日志：Logs.error 只打 logcat，很容易被刷掉，
+            // 之前就是因此一直看不出「安装其实失败了」。
+            com.doudi.module.util.Logs.add(label + "安装失败 "
+                    + t.getClass().getSimpleName() + ' ' + t.getMessage());
+        }
+    }
+
+    /** 宿主的 apk 路径；拿不到返回 null（部分功能要拿它读自己的资源）。 */
+    private static String sourceDir(PackageReadyParam param) {
+        try {
+            android.content.pm.ApplicationInfo info = param.getApplicationInfo();
+            return info == null ? null : info.sourceDir;
+        } catch (Throwable t) {
+            return null;
+        }
     }
 
     /**
@@ -404,13 +628,47 @@ public final class DouDiModule extends XposedModule {
      * <p>onPackageReady 阶段 Application 往往还没创建，{@code Config.context()} 会是 null，
      * 所以起一个短命后台线程轮询，拿到 Context 立刻发一次就退出。
      */
+    /**
+     * 返回键探针：hook 住 Activity#dispatchKeyEvent，把 BACK 的到达与处理结果写进日志。
+     * 只记录、不改返回值。日志里有「按下/抬起」＝按键到了宿主；
+     * 宿主消费=false ＝宿主自己不吃，问题在宿主的返回拦截，不在系统或输入法。
+     */
+    private void installBackProbe(ClassLoader loader) {
+        try {
+            Class<?> activity = Class.forName("android.app.Activity", false, loader);
+            java.lang.reflect.Method dispatch = activity.getDeclaredMethod(
+                    "dispatchKeyEvent", android.view.KeyEvent.class);
+            hook(dispatch).intercept((io.github.libxposed.api.XposedInterface.Chain chain) -> {
+                Object arg = chain.getArg(0);
+                if (arg instanceof android.view.KeyEvent
+                        && ((android.view.KeyEvent) arg).getKeyCode()
+                            == android.view.KeyEvent.KEYCODE_BACK) {
+                    android.view.KeyEvent key = (android.view.KeyEvent) arg;
+                    Object result = chain.proceed();
+                    try {
+                        com.doudi.module.util.Logs.add("返回探针：BACK "
+                                + (key.getAction() == android.view.KeyEvent.ACTION_DOWN ? "按下" : "抬起")
+                                + " 页面=" + chain.getThisObject().getClass().getSimpleName()
+                                + " 宿主消费=" + result);
+                    } catch (Throwable ignored) {
+                    }
+                    return result;
+                }
+                return chain.proceed();
+            });
+            Log.i(TAG, "返回探针已安装");
+        } catch (Throwable t) {
+            Log.w(TAG, "返回探针安装失败", t);
+        }
+    }
+
     private static void reportAlive(String packageName) {
         new Thread(() -> {
             // 原来是 600 次 × 200ms 的固定轮询，等于空转两分钟。
             // 现在总时长不变（120 秒），间隔逐步放宽到 2 秒，唤醒次数降到七十次左右。
             long deadline = System.currentTimeMillis() + 120_000L;
             for (int i = 0; System.currentTimeMillis() < deadline; i++) {
-                android.content.Context context = com.doudi.module.Config.context();
+                android.content.Context context = Config.context();
                 if (context != null) {
                     String version = "";
                     try {

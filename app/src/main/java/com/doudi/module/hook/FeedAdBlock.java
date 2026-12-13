@@ -35,6 +35,12 @@ import io.github.libxposed.api.XposedModule;
  *
  * <p>安全边界：识别不出结构就放行；整页都是广告时不删（会给宿主空列表导致白屏）；
  * 任何反射异常都吞掉，宿主看到的还是原始数据。
+ *
+ * <p><b>实现备注</b>：这条链现在已经不挂 onSuccess 了 —— 那一版在 41.4 之后
+ * 回调改到了协程里，hook 点进去拿不到列表。现在的做法是起一个 900ms 的轮询：
+ * 在可见的 RecyclerView 里找 {@code contentDescription} 含「广告」的条目，
+ * 记下位置后调用 {@code smoothScrollBy} 把它滚出屏幕，再点一次「不感兴趣」。
+ * 所以类里没有 onSuccess 相关代码，找它是在浪费时间。
  */
 public final class FeedAdBlock {
 

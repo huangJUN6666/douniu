@@ -50,6 +50,8 @@ public final class Config {
     public static final String KEY_ANTI_RECALL = "anti_recall";
     /** 会话语音保存开关。 */
     public static final String KEY_VOICE_SAVE = "voice_save";
+    /** 会话表情包保存开关：长按聊天里的表情 / 表情包，菜单里出现「保存表情」。 */
+    public static final String KEY_STICKER_SAVE = "sticker_save";
     /** 评论区语音保存开关（和会话语音分开，互不影响）。 */
     public static final String KEY_COMMENT_VOICE_SAVE = "comment_voice_save";
     /** 评论区图片保存：开了之后，评论区保存的图片走无水印原图。 */
@@ -228,6 +230,24 @@ public final class Config {
     public static final String KEY_SKIP_LIVE = "skip_live";
 
     /**
+     * 短剧去广告：短剧播放页的贴片广告 + 推荐流里的短剧广告卡片。
+     *
+     * <p>和信息流广告不是一条路。信息流广告是一条 Aweme，带 isAd 标记，
+     * 靠「识别到就划走」处理；短剧贴片是播放器里的广告位
+     * （APP_VIDEO_PATCH_AD_PRE / POST），它不占信息流的位置，划走那套对它无效，
+     * 只能在广告位开关那一层直接关掉。
+     *
+     * <p>默认关：短剧广告位同时被「看广告解锁下一集」复用，
+     * 打开后解锁流程会变成秒过 —— 对想拿奖励的用户是好事，但属于行为改变，
+     * 不默认替用户做主。
+     */
+    public static final String KEY_SKIP_DRAMA_AD = "skip_drama_ad";
+
+    public static boolean skipDramaAd() {
+        return bool(KEY_SKIP_DRAMA_AD, false);
+    }
+
+    /**
      * 内容过滤的进阶条件：文案关键词、作者、最低点赞。
      *
      * 默认全部为空/0，也就是不生效 —— 这类条件比"跳过广告"主观得多，
@@ -255,7 +275,7 @@ public final class Config {
     public static final String KEY_AUTO_HIDE_LAUNCHER = "auto_hide_launcher";
 
     public static boolean autoHideLauncher() {
-        return bool(KEY_AUTO_HIDE_LAUNCHER, false);
+        return bool(KEY_AUTO_HIDE_LAUNCHER, true);
     }
 
     /* ------------------------------------------------------------ 版本检查 */
@@ -860,12 +880,28 @@ public final class Config {
         return min + (int) (Math.random() * (max - min + 1));
     }
 
+    /**
+     * 设置模式下单条视频至少看几秒。
+     *
+     * <p>面板上「每条最短停留 / 最长停留」（scroll_min / scroll_max）从 1.4x 起就一直
+     * 存在，但 {@code FatFishHook} **从来没有读过它们** —— 停留时长完全由决策结果决定，
+     * AI 说看 46 秒就真看 46 秒。表现就是「开了自动刷，屏幕半天不动」，
+     * 用户改了停留时间也毫无变化。这里把它接回后端。
+     */
+    public static int dwellMinSec() {
+        return Math.max(1, Math.min(600, integer(KEY_SCROLL_MIN, 12)));
+    }
+
+    /** 设置模式下单条视频最多看几秒（不会低于最小值）。 */
+    public static int dwellMaxSec() {
+        int min = dwellMinSec();
+        return Math.max(min, Math.min(600, integer(KEY_SCROLL_MAX, 60)));
+    }
+
     /** 评论概率取法：默认随机区间。 */
     public static boolean commentRateRandom() {
         return !"fixed".equals(text(KEY_COMMENT_MODE, "random"));
-    }
-
-    /** 本次评论用的概率：随机模式下每次重新摇。 */
+    }    /** 本次评论用的概率：随机模式下每次重新摇。 */
     public static int commentRate() {
         if (!commentRateRandom()) {
             return flowCommentRate();
@@ -957,9 +993,24 @@ public final class Config {
         return bool(KEY_FATFISH_LIKE, false);
     }
 
-    /** 大肥鱼是否在群聊里自动回复。 */
+    /**
+     * 会话大肥鱼维护开关。
+     *
+     * <p>2026-12-07：群聊接话这条路必须把字填进宿主的输入框，
+     * 填字会把抖音自己的快捷表情面板带出来；面板不收掉，返回键就被一直吃掉。
+     * 现有实现还没稳，按作者要求整体停用，并在界面提示「作者正在修复中」。
+     * 功能代码一行没删，改回 false 即恢复。
+     */
+    public static final boolean GROUP_REPLY_FIXING = true;
+
+    /** 是否处于「作者正在修复中」的维护状态。 */
+    public static boolean groupReplyFixing() {
+        return GROUP_REPLY_FIXING;
+    }
+
+    /** 大肥鱼是否在群聊里自动回复。维护期间一律 false。 */
     public static boolean fatFishGroupReply() {
-        return bool(KEY_FATFISH_GROUP_REPLY, false);
+        return !GROUP_REPLY_FIXING && bool(KEY_FATFISH_GROUP_REPLY, false);
     }
 
     /** 群聊回复频率：0=每条 1=三到五条 2=十几条。 */
@@ -977,17 +1028,7 @@ public final class Config {
         if (cached != null && System.currentTimeMillis() - allowCacheAt < 1500L) {
             return cached;
         }
-        java.util.Set<String> set = new java.util.LinkedHashSet<>();
-        try {
-            org.json.JSONArray array = new org.json.JSONArray(text(KEY_FATFISH_SESSIONS, "[]"));
-            for (int i = 0; i < array.length(); i++) {
-                String id = array.optString(i, "");
-                if (!id.isEmpty()) {
-                    set.add(id);
-                }
-            }
-        } catch (Throwable ignored) {
-        }
+        java.util.Set<String> set = new java.util.LinkedHashSet<>(readSessionsRaw());
         allowCache = set;
         allowCacheAt = System.currentTimeMillis();
         return set;
@@ -1069,32 +1110,15 @@ public final class Config {
         if (cached != null && System.currentTimeMillis() - denyCacheAt < 1500L) {
             return cached;
         }
-        java.util.Set<String> set = new java.util.LinkedHashSet<>();
-        try {
-            org.json.JSONArray array = new org.json.JSONArray(text(KEY_FATFISH_DENY, "[]"));
-            for (int i = 0; i < array.length(); i++) {
-                String id = array.optString(i, "");
-                if (!id.isEmpty()) {
-                    set.add(id);
-                }
-            }
-        } catch (Throwable ignored) {
-        }
+        java.util.Set<String> set = new java.util.LinkedHashSet<>(readDenyRaw());
         denyCache = set;
         denyCacheAt = System.currentTimeMillis();
         return set;
     }
 
     public static void setFatFishSessionDeny(java.util.Collection<String> ids) {
-        org.json.JSONArray array = new org.json.JSONArray();
-        if (ids != null) {
-            for (String id : ids) {
-                array.put(id);
-            }
-        }
-        putStringFor(KEY_FATFISH_DENY, array.toString());
-        denyCache = null;
-        denyCacheAt = 0L;
+        writeDenyRaw(new java.util.LinkedHashSet<>(ids == null
+                ? java.util.Collections.<String>emptySet() : ids));
     }
 
     /** 这个会话是不是被用户明确关掉了。 */
@@ -1149,16 +1173,28 @@ public final class Config {
         return name.replaceAll("\\s*[(（]\\d+[)）]\\s*$", "").trim();
     }
 
+    /**
+     * 「用户明确要清空白名单」的放行开关。
+     *
+     * <p>只有面板上的「全部关掉」会把它置 true。其余任何整份覆盖写，
+     * 想把一个非空名单写成空，一律拒绝 —— 这就是「我开了几个群，过一会儿
+     * 它们自己全关了 / 一条都不回」的根源：别的界面拿的是打开那一刻的快照，
+     * 整份写回时把新加的群抹掉了。
+     */
+    public static volatile boolean allowClearSessions = false;
+
     public static void setFatFishSessionAllow(java.util.Collection<String> ids) {
-        org.json.JSONArray array = new org.json.JSONArray();
-        if (ids != null) {
-            for (String id : ids) {
-                array.put(id);
+        java.util.Set<String> fresh = new java.util.LinkedHashSet<>(ids == null
+                ? java.util.Collections.<String>emptySet() : ids);
+        if (fresh.isEmpty() && !allowClearSessions) {
+            java.util.Set<String> now = readSessionsRaw();
+            if (!now.isEmpty()) {
+                com.doudi.module.util.Logs.add("大肥鱼按群：拦下一次「把非空白名单写成空」"
+                        + "（当前 " + now.size() + " 条保留）");
+                return;
             }
         }
-        putStringFor(KEY_FATFISH_SESSIONS, array.toString());
-        allowCache = null;
-        allowCacheAt = 0L;
+        writeSessionsRaw(fresh);
         // 以前这里会把总开关跟着名单一起改：名单一空就把「群聊自动回复」关掉。
         // 后果是用户刚在群里打开，别处一次「整份覆盖写」把名单写空，开关就被
         // 系统自己关掉了 —— 用户看到的是「它自己关了两次」。
@@ -1202,6 +1238,369 @@ public final class Config {
     }
 
     /**
+     * 白名单里到底开着几个**群**（不是几条记录）。
+     *
+     * <p>同一个群可能同时有 {@code name:群名} 和会话 id 两条记录，
+     * 直接 {@code size()} 会把一个群数成两个 —— 面板上就会出现
+     * 「我明明只开了一个群，标题写着 2 个」。
+     */
+    public static int countActiveGroups(java.util.Collection<String> allow) {
+        if (allow == null || allow.isEmpty()) {
+            return 0;
+        }
+        java.util.Set<String> groups = new java.util.HashSet<>();
+        for (String key : allow) {
+            if (key == null || key.isEmpty()) {
+                continue;
+            }
+            if (key.startsWith("name:")) {
+                groups.add("n:" + bareName(key.substring(5)));
+                continue;
+            }
+            String name = sessionNameOf(key);
+            if (name != null && !name.trim().isEmpty()) {
+                groups.add("n:" + bareName(name));
+            } else {
+                groups.add("i:" + key);
+            }
+        }
+        return groups.size();
+    }
+
+    /**
+     * 打开一个群：allow 里把 id 和 name:群名 都写全，**并把 deny 里同群的所有形态清掉**。
+     *
+     * <p>这是「开了却不回」最常见的一种：上次关这个群时 deny 里留了一条
+     * {@code name:某某群}，这次面板拿到的 key 是会话 id，只往 allow 里加 id
+     * 是清不掉那条 name 的 —— {@link #sessionDenied} 按名字反查，照样判「已关」，
+     * 于是用户看着开关是开的，AI 一句都不回。
+     */
+    public static synchronized void enableFatFishSession(String id, String name) {
+        allowFatFishSession(id, name);
+        com.doudi.module.util.Logs.add("大肥鱼按群：打开「" + (bareName(name).isEmpty() ? id : bareName(name))
+                + "」 allow=" + readSessionsRaw().size() + " deny=" + readDenyRaw().size());
+    }
+
+    /**
+     * 面板回读开关状态：判定规则和回复链路完全一致。
+     *
+     * <p>以前面板只看 {@code allow.contains(key)}，而 allow 里存的可能是
+     * {@code name:群名}、也可能是会话 id，两边一错位就显示成「关」，
+     * 用户再点一下反而把开关拨到关 —— 这就是「我明明开了两个群」却一个都没生效。
+     */
+    public static boolean fatFishSessionOn(String id, String name) {
+        if (GROUP_REPLY_FIXING) {
+            return false;   // 维护期间：任何群都不接话
+        }
+        if (sessionDenied(id, name)) {
+            return false;
+        }
+        if (fatFishReplyAll()) {
+            return true;
+        }
+        java.util.Set<String> allow = fatFishSessionAllow();
+        if (id != null && !id.isEmpty() && allow.contains(id)) {
+            return true;
+        }
+        String bare = bareName(name);
+        if (bare.isEmpty()) {
+            return false;
+        }
+        if (allow.contains("name:" + bare)) {
+            return true;
+        }
+        // 名单里存的是 id，面板这边只有名字：按名字反查一次。
+        for (String key : allow) {
+            if (key == null || key.isEmpty() || key.startsWith("name:")) {
+                continue;
+            }
+            String stored = sessionNameLoose(key);
+            if (stored != null && !stored.isEmpty()
+                    && sameGroupName(bareName(stored), bare)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 彻底关掉一个群：写进 deny，并把它从 allow 里所有形态删干净。
+     *
+     * <p>为什么必须两边都动：
+     * <ul>
+     *   <li>只删 allow，在「全部群都接」打开时等于没关 —— 它照样回；</li>
+     *   <li>同一个群在名单里可能有三种写法（真实 id、0:1:uid:uid、name:群名），
+     *       漏掉任何一种都会让它继续匹配上，用户看到的就是「关了还有残留」。</li>
+     * </ul>
+     * deny 的优先级最高（{@code sessionDenied}），所以写进去就是真的关。
+     */
+    public static synchronized void forgetFatFishSession(String id, String name) {
+        String bare = bareName(name);
+        java.util.Set<String> deny = readDenyRaw();
+        boolean denyChanged = false;
+        if (id != null && !id.isEmpty()) {
+            denyChanged |= deny.add(id);
+        }
+        if (!bare.isEmpty()) {
+            denyChanged |= deny.add("name:" + bare);
+        }
+        if (denyChanged) {
+            setFatFishSessionDeny(deny);
+        }
+
+        java.util.Set<String> allow = readSessionsRaw();
+        boolean changed = false;
+        if (id != null && !id.isEmpty()) {
+            changed |= allow.remove(id);
+        }
+        for (String key : new java.util.ArrayList<>(allow)) {
+            if (key == null || key.isEmpty()) {
+                continue;
+            }
+            if (key.startsWith("name:")) {
+                // 只删**这个群**的名字条目。
+                // 以前这里无条件 allow.remove(key)，等于关一个群把所有 name: 全清了 ——
+                // 表现就是「我只关了一个群，其他开着的群也一条不回了」。
+                if (!bare.isEmpty() && sameGroupName(bareName(key.substring(5)), bare)) {
+                    changed |= allow.remove(key);
+                }
+            } else if (!bare.isEmpty()) {
+                String stored = sessionNameLoose(key);
+                if (stored != null && sameGroupName(bareName(stored), bare)) {
+                    changed |= allow.remove(key);
+                }
+            }
+        }
+        if (changed) {
+            writeSessionsRaw(allow);
+        }
+    }
+
+    /**
+     * 明确打开一个群：从 deny 里摘掉，同时保证 allow 里只有一条干净记录。
+     *
+     * <p>先摘 deny 再写 allow，顺序不能反：deny 优先级更高，先加 allow 也没用。
+     */
+    public static synchronized void allowFatFishSession(String id, String name) {
+        String bare = bareName(name);
+        java.util.Set<String> deny = readDenyRaw();
+        boolean changed = false;
+        if (id != null && !id.isEmpty()) {
+            changed |= deny.remove(id);
+        }
+        if (!bare.isEmpty()) {
+            changed |= deny.remove("name:" + bare);
+            for (String key : new java.util.ArrayList<>(deny)) {
+                if (key == null || key.isEmpty() || key.startsWith("name:")) {
+                    continue;
+                }
+                String stored = sessionNameLoose(key);
+                if (stored != null && sameGroupName(bareName(stored), bare)) {
+                    changed |= deny.remove(key);      // 另一种 id 形态也一并解封
+                }
+            }
+        }
+        if (changed) {
+            setFatFishSessionDeny(deny);
+        }
+
+        java.util.Set<String> allow = readSessionsRaw();
+        boolean allowChanged = false;
+        if (id != null && !id.isEmpty()) {
+            allowChanged |= allow.add(id);
+        }
+        if (!bare.isEmpty()) {
+            allowChanged |= allow.add("name:" + bare);
+        }
+        if (allowChanged) {
+            writeSessionsRaw(allow);
+        }
+        if (!fatFishReplyAll() && !bool(KEY_FATFISH_GROUP_REPLY, false)) {
+            putBooleanFor(KEY_FATFISH_GROUP_REPLY, true);
+            com.doudi.module.util.Logs.add("大肥鱼按群：新增群 → 总开关自动打开");
+        }
+    }
+
+    /* ================= 会话名单的落盘：独立 JSON 文件 =================
+     *
+     * 为什么不放 SharedPreferences：
+     * 这份名单是「用户在面板里拨了开关」的结果，必须落得住。实测过两次
+     * 「点了开、日志也写了 → 回到文件里却没有」：抖音自己的 prefs 在多个进程里
+     * 各有一份内存副本，谁后 apply 谁把整份文件覆盖回去，我们刚写的那条就没了。
+     * 名单一空，回复链路就判定「这个群没开」，表现就是「开了两个群，一句不回」。
+     *
+     * 所以名单单独存一个 JSON 文件（与日志同目录，先写 .tmp 再 rename 原子替换），
+     * 读写都直接走磁盘，只有一个写者，不会再被别人的旧副本盖掉。
+     * prefs 里那份只当旧版本的一次性迁移源。
+     */
+
+    private static volatile java.io.File sessDocFile;
+
+    private static java.io.File sessDoc() {
+        java.io.File cached = sessDocFile;
+        if (cached != null) {
+            return cached;
+        }
+        try {
+            android.content.Context app = context();
+            if (app == null) {
+                return null;
+            }
+            java.io.File[] dirs = app.getExternalMediaDirs();
+            if (dirs == null || dirs.length == 0 || dirs[0] == null) {
+                return null;
+            }
+            java.io.File dir = dirs[0];
+            if (!dir.exists()) {
+                dir.mkdirs();
+            }
+            java.io.File file = new java.io.File(dir, "doudi_sessions.json");
+            sessDocFile = file;
+            return file;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private static synchronized org.json.JSONObject readSessDoc() {
+        java.io.File file = sessDoc();
+        if (file != null && file.exists()) {
+            String raw = readAll(file);
+            if (raw != null && !raw.trim().isEmpty()) {
+                try {
+                    return new org.json.JSONObject(raw);
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        // 文件还没有（或坏了）：把 prefs 里的旧名单迁一次，之后就以文件为准。
+        org.json.JSONObject doc = new org.json.JSONObject();
+        try {
+            doc.put("allow", new org.json.JSONArray(text(KEY_FATFISH_SESSIONS, "[]")));
+        } catch (Throwable ignored) {
+        }
+        try {
+            doc.put("deny", new org.json.JSONArray(text(KEY_FATFISH_DENY, "[]")));
+        } catch (Throwable ignored) {
+        }
+        writeSessDoc(doc);
+        return doc;
+    }
+
+    private static synchronized void writeSessDoc(org.json.JSONObject doc) {
+        java.io.File file = sessDoc();
+        if (file == null) {
+            return;
+        }
+        byte[] data;
+        try {
+            data = doc.toString().getBytes("UTF-8");
+        } catch (Throwable t) {
+            return;
+        }
+        java.io.File tmp = new java.io.File(file.getPath() + ".tmp");
+        java.io.FileOutputStream out = null;
+        try {
+            out = new java.io.FileOutputStream(tmp, false);
+            out.write(data);
+            out.flush();
+            try {
+                out.getFD().sync();
+            } catch (Throwable ignored) {
+            }
+            out.close();
+            out = null;
+            if (!tmp.renameTo(file)) {
+                // 有些机型 rename 到已存在的文件会失败，退化成直接覆盖。
+                java.io.FileOutputStream direct = new java.io.FileOutputStream(file, false);
+                direct.write(data);
+                direct.close();
+                tmp.delete();
+            }
+        } catch (Throwable ignored) {
+            try {
+                if (out != null) {
+                    out.close();
+                }
+            } catch (Throwable ignored2) {
+            }
+        }
+    }
+
+    private static String readAll(java.io.File file) {
+        try {
+            java.io.FileInputStream in = new java.io.FileInputStream(file);
+            java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[4096];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                bos.write(buf, 0, n);
+            }
+            in.close();
+            return new String(bos.toByteArray(), "UTF-8");
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private static org.json.JSONArray toArray(java.util.Collection<String> ids) {
+        org.json.JSONArray array = new org.json.JSONArray();
+        if (ids != null) {
+            for (String id : ids) {
+                if (id != null && !id.isEmpty()) {
+                    array.put(id);
+                }
+            }
+        }
+        return array;
+    }
+
+    private static java.util.Set<String> toSet(org.json.JSONArray array) {
+        java.util.Set<String> set = new java.util.LinkedHashSet<>();
+        if (array == null) {
+            return set;
+        }
+        for (int i = 0; i < array.length(); i++) {
+            String id = array.optString(i, "");
+            if (!id.isEmpty()) {
+                set.add(id);
+            }
+        }
+        return set;
+    }
+
+    /** 写之前直读 deny，缓存里的可能是 1.5 秒前的旧快照。 */
+    private static java.util.Set<String> readDenyRaw() {
+        return toSet(readSessDoc().optJSONArray("deny"));
+    }
+
+    private static void writeDenyRaw(java.util.Set<String> set) {
+        synchronized (Config.class) {
+            org.json.JSONObject doc = readSessDoc();
+            try {
+                doc.put("deny", toArray(set));
+            } catch (Throwable ignored) {
+            }
+            writeSessDoc(doc);
+        }
+        denyCache = null;
+        denyCacheAt = 0L;
+    }
+
+    /** 两个群名是不是同一个（OCR 误差、改名、带不带后缀都算）。 */
+    private static boolean sameGroupName(String a, String b) {
+        if (a == null || b == null) {
+            return false;
+        }
+        String x = a.trim();
+        String y = b.trim();
+        if (x.isEmpty() || y.isEmpty()) {
+            return false;
+        }
+        return x.equals(y) || x.contains(y) || y.contains(x);
+    }
+
+    /**
      * 把「name:群名」这种临时条目换成真实群号，其余条目一条不动。
      *
      * <p>这是「抓取群号」的落地动作：只要用户进过一次这个群，名字条目就升级成
@@ -1222,28 +1621,20 @@ public final class Config {
         }
     }
 
-    /** 绕过缓存直读 prefs：写之前必须拿最新的，缓存里的可能是 1.5 秒前的旧快照。 */
+    /** 绕过缓存直读名单文件：写之前必须拿最新的，缓存里的可能是 1.5 秒前的旧快照。 */
     private static java.util.Set<String> readSessionsRaw() {
-        java.util.Set<String> set = new java.util.LinkedHashSet<>();
-        try {
-            org.json.JSONArray array = new org.json.JSONArray(text(KEY_FATFISH_SESSIONS, "[]"));
-            for (int i = 0; i < array.length(); i++) {
-                String id = array.optString(i, "");
-                if (!id.isEmpty()) {
-                    set.add(id);
-                }
-            }
-        } catch (Throwable ignored) {
-        }
-        return set;
+        return toSet(readSessDoc().optJSONArray("allow"));
     }
 
     private static void writeSessionsRaw(java.util.Set<String> set) {
-        org.json.JSONArray array = new org.json.JSONArray();
-        for (String id : set) {
-            array.put(id);
+        synchronized (Config.class) {
+            org.json.JSONObject doc = readSessDoc();
+            try {
+                doc.put("allow", toArray(set));
+            } catch (Throwable ignored) {
+            }
+            writeSessDoc(doc);
         }
-        putStringFor(KEY_FATFISH_SESSIONS, array.toString());
         allowCache = null;
         allowCacheAt = 0L;
     }
@@ -1390,6 +1781,16 @@ public final class Config {
         }
         if (text.contains("在线") || text.contains("群友") || text.contains("公告")
                 || text.contains("简介") || text.contains("高收益")) {
+            return false;
+        }
+        // 「这个会话」「这个群」是弹窗读不到标题时的占位文案。
+        // 一旦被当成群名存进 seen，按群列表里就会出现一条叫「这个会话」的假条目。
+        if (text.equals("这个会话") || text.equals("这个群") || text.equals("该会话")) {
+            return false;
+        }
+        // 消息摘要：谁邀请了谁、谁赞了你、谁发来多少条 —— 这些都不是群名。
+        if (text.contains("邀请了") || text.contains("加入了群聊") || text.contains("赞了你的")
+                || text.contains("发来") || text.contains("拍了拍")) {
             return false;
         }
         // 「@俗 悯 回」「@情 打他」—— 群里喊人的口令，不是群名
@@ -1586,7 +1987,7 @@ public final class Config {
     }
 
     public static boolean fatFishReplyAll() {
-        return bool(KEY_FATFISH_ALL, false);
+        return !GROUP_REPLY_FIXING && bool(KEY_FATFISH_ALL, false);
     }
 
     /** 频率的中文说明，面板摘要用。 */    /** 频率的中文说明，面板摘要用。 */
@@ -1672,6 +2073,11 @@ public final class Config {
         return bool(KEY_VOICE_SAVE, false);
     }
 
+    /** 会话表情包保存：关掉时表情的长按菜单保持原样，不插任何项。 */
+    public static boolean stickerSave() {
+        return bool(KEY_STICKER_SAVE, false);
+    }
+
     /** 评论语音保存：关掉时评论长按面板里不出现「保存语音」。 */
     public static boolean commentVoiceSave() {
         return bool(KEY_COMMENT_VOICE_SAVE, false);
@@ -1739,6 +2145,9 @@ public final class Config {
         if ("低赞".equals(kind)) {
             return "skip_count_lowlike";
         }
+        if ("短剧广告".equals(kind)) {
+            return "skip_count_drama";
+        }
         return "skip_count_other";
     }
 
@@ -1766,7 +2175,8 @@ public final class Config {
     /** 所有分类合计，用于面板摘要。 */
     public static int skipTotal() {
         return skipCount("广告") + skipCount("直播") + skipCount("图文")
-                + skipCount("关键词") + skipCount("作者") + skipCount("低赞");
+                + skipCount("关键词") + skipCount("作者") + skipCount("低赞")
+                + skipCount("短剧广告");
     }
 
     /** 清空统计。 */
@@ -1783,6 +2193,7 @@ public final class Config {
                     .remove(skipCountKey("关键词"))
                     .remove(skipCountKey("作者"))
                     .remove(skipCountKey("低赞"))
+                    .remove(skipCountKey("短剧广告"))
                     .remove(skipCountKey("非视频"))
                     .apply();
         } catch (Throwable ignored) {

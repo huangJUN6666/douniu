@@ -44,24 +44,49 @@ final class RemoteCmd {
                 "Android/media/" + activity.getPackageName());
         final File cmdFile = new File(dir, "doudi_cmd.txt");
 
-        handler.postDelayed(new Runnable() {
-            @Override
-            public void run() {
+        // 轮询必须放后台线程。
+        //
+        // 原来这段是 handler.postDelayed(this, 1500) —— 在**主线程**每 1.5 秒做一次
+        // cmdFile.exists()。而 /sdcard 是 FUSE，每次 stat 都要跨进程；这个目录里
+        // 同时还有 doudi.log / doudi_money.txt 在持续写，元数据竞争会让这次调用
+        // 偶尔阻塞几十到几百毫秒。主线程一卡，按键事件就排在队列里处理不掉 ——
+        // 真机表现就是「进入会话后返回点了没反应」，且只有装了 FatFishHook 才出现，
+        // 用 stage 二分能一路定位到这里。现在 IO 全在后台线程，命中指令才切回主线程。
+        Thread watcher = new Thread(() -> {
+            try {
+                Thread.sleep(2500L);
+            } catch (InterruptedException e) {
+                return;
+            }
+            while (true) {
+                String cmd = null;
                 try {
                     if (cmdFile.exists()) {
-                        String cmd = read(cmdFile).trim();
-                        // 先删再执行，避免同一个命令被执行两次
+                        cmd = read(cmdFile).trim();
                         //noinspection ResultOfMethodCallIgnored
                         cmdFile.delete();
-                        if (!cmd.isEmpty()) {
-                            handle(cmd);
-                        }
                     }
                 } catch (Throwable ignored) {
                 }
-                handler.postDelayed(this, 1500L);
+                if (cmd != null && !cmd.isEmpty()) {
+                    final String command = cmd;
+                    // 指令最终会碰 Activity / 配置，回主线程执行。
+                    handler.post(() -> {
+                        try {
+                            handle(command);
+                        } catch (Throwable ignored) {
+                        }
+                    });
+                }
+                try {
+                    Thread.sleep(1500L);
+                } catch (InterruptedException e) {
+                    return;
+                }
             }
-        }, 2500L);
+        }, "doudi-cmd");
+        watcher.setDaemon(true);
+        watcher.start();
     }
 
     private static void handle(String cmd) {
@@ -71,27 +96,43 @@ final class RemoteCmd {
                 com.doudi.module.Config.putStringFor("fatfish_comment_date", "");
                 com.doudi.module.Config.putIntFor("fatfish_comment_count", 0);
                 Logs.add("远程指令：评论计数已清零");
-            } else if (lower.startsWith("pause")) {
-                FatFishHook.stop();
-                Logs.add("远程指令：已暂停自动循环");
             } else if (lower.startsWith("resume")) {
-                FatFishHook.resume();
-                Logs.add("远程指令：已恢复自动循环");
-            } else if (lower.startsWith("open")) {
-                Logs.add("远程指令：打开评论面板 → " + FatFishHook.openCommentOnly());
-            } else if (lower.startsWith("comment")) {
-                Logs.add("远程指令：试发评论 → " + FatFishHook.testComment());
-            } else if (lower.startsWith("reply")) {
-                Logs.add("远程指令：试回复评论 → " + FatFishHook.testReply());
-            } else if (lower.startsWith("video")) {
-                Logs.add("远程指令：试评视频 → " + FatFishHook.testVideoComment());
-            } else if (lower.startsWith("like")) {
-                Logs.add("远程指令：试点赞 → " + FatFishHook.testLike());
+                // 2026-12-12：自动刷视频 / 自动评论链路已下线，pause / resume 两个指令
+                // 现在只回一句提示，避免旧脚本静默失败。
+                Logs.add("远程指令：大肥鱼自动刷已下线，该指令无效");
+            } else if (lower.startsWith("direct")) {
+                // 调试专用：后台直发一条一级评论（完全不碰输入框/键盘/发送按钮）。
+                // 用法：echo "direct 正文" > doudi_cmd.txt
+                String text = cmd.length() > 6 ? cmd.substring(6).trim() : "";
+                if (text.isEmpty()) {
+                    text = "后台直发测试";
+                }
+                Activity host = ActivityTracker.current();
+                ClassLoader loader = host == null
+                        ? RemoteCmd.class.getClassLoader() : host.getClassLoader();
+                String apk = null;
+                try {
+                    apk = host == null ? null : host.getApplicationInfo().sourceDir;
+                } catch (Throwable ignored) {
+                }
+                boolean ok = CommentSender.init(loader, apk);
+                Logs.add("直发评论：init=" + ok + "（" + CommentSender.why() + "）");
+                if (ok) {
+                    Logs.add("直发评论：模型字段\n" + CommentSender.describeModel());
+                    Logs.add("直发评论：结果「" + text + "」→ "
+                            + CommentSender.send(text));
+                }
+            } else if (lower.startsWith("say ")) {
+                // 调试专用：把指定文字走一遍真实的群聊发送链路。
+                // 只验证「填字 → 点发送 → 校验」这一段，不调 AI。
+                String text = cmd.substring(4).trim();
+                GroupAutoReply.sendForTest(text);
+                Logs.add("远程指令：试发群消息「" + text + "」");
             } else if (lower.startsWith("groups")) {
                 // 只读诊断：把「消息页从上往下前 10 个群」原样打出来。
                 // 用来核对识别准不准、有没有重复 —— 不点任何群，不改任何设置。
                 try {
-                    Activity activity = FatFishHook.currentActivity();
+                    Activity activity = ActivityTracker.current();
                     android.view.View decor = activity == null || activity.getWindow() == null
                             ? null : activity.getWindow().getDecorView();
                     MessageListScanner.setDebug(true);
@@ -177,13 +218,13 @@ final class RemoteCmd {
                         + " 待回=" + GroupAutoReply.pendingCount());
             } else if (lower.startsWith("input")) {
                 Logs.add("远程指令：输入控件 = "
-                        + UiDump.findEditable(FatFishHook.currentActivity()));
+                        + UiDump.findEditable(ActivityTracker.current()));
             } else if (lower.startsWith("dump")) {
                 Logs.add("远程指令：界面结构 = "
-                        + UiDump.describe(FatFishHook.currentActivity()));
+                        + UiDump.describe(ActivityTracker.current()));
             } else if (lower.startsWith("panel")) {
                 // 调界面用：不用在手机上点「我 → 设置 → 抖牛」，adb 写一条就能弹面板截图
-                Activity host = FatFishHook.currentActivity();
+                Activity host = ActivityTracker.current();
                 if (host == null) {
                     Logs.add("远程指令：当前没有 Activity，先把抖音切到前台");
                 } else {
@@ -217,8 +258,6 @@ final class RemoteCmd {
                 com.doudi.module.Config.putIntFor(
                         com.doudi.module.Config.KEY_THEME_ACCENT, preset.accent);
                 Logs.add("远程指令：主题 = " + preset.name);
-            } else if (lower.startsWith("stats")) {
-                Logs.add("远程指令：状态 = " + FatFishHook.stats());
             } else if (lower.startsWith("cfg")) {
                 // 调大肥鱼参数用：几个开关和接入点状态一次看清，
                 // 不用在手机上翻三层设置才知道是"没开"还是"没配接口"。

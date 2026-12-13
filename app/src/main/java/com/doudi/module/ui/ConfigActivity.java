@@ -96,14 +96,19 @@ public final class ConfigActivity extends Activity {
         root.addView(buildHeader(), lp(MP, WC));
         root.addView(buildStatusCard(), top(MP, WC, 18));
         root.addView(buildQuickRow(), top(MP, WC, 12));
-        root.addView(buildEntryCard(), top(MP, WC, 10));
         root.addView(sectionTitle("牛系列"), top(MP, WC, 26));
         root.addView(buildNiuSeries(), top(MP, WC, 10));
+        root.addView(sectionTitle("设置"), top(MP, WC, 26));
+        root.addView(linkRow("桌面图标",
+                        launcherHidden() ? "已隐藏 \u203a" : "显示中 \u203a",
+                        v -> toggleLauncher()),
+                top(MP, WC, 10));
         root.addView(sectionTitle("关于"), top(MP, WC, 26));
         root.addView(linkRow("GitHub 项目", "huangJUN6666/douniu \u203a",
                 v -> openUrl("https://github.com/huangJUN6666/douniu")), top(MP, WC, 10));
-        root.addView(linkRow("交流群组", "Telegram 加入 ›", v -> openGroup()), top(MP, WC, 10));
-        root.addView(linkRow("支持作者", "查看赞赏码 ›", v -> showReward()), top(MP, WC, 10));
+        root.addView(linkRow("交流群组 1", "Telegram 加入 \u203a", v -> openGroup()), top(MP, WC, 10));
+        root.addView(linkRow("交流群组 2", "QQ 加入 \u203a", v -> openQqGroup()), top(MP, WC, 10));
+        root.addView(linkRow("支持作者", "查看赞赏码 \u203a", v -> showReward()), top(MP, WC, 10));
 
         scroll.addView(root, new ViewGroup.LayoutParams(MP, WC));
         setContentView(scroll);
@@ -179,6 +184,9 @@ public final class ConfigActivity extends Activity {
             com.doudi.module.util.Logs.add("桌面图标已隐藏（模块已激活）");
             Toast.makeText(this, "配置已生效，桌面图标已隐藏\n以后从抖音「我 → 设置 → 抖牛」进入",
                     Toast.LENGTH_LONG).show();
+            // 重画一遍，让「设置 → 桌面图标」那行立刻变成「已隐藏」，
+            // 否则这一页还是打开时的旧文案，看着像没生效
+            recreate();
         } catch (Throwable t) {
             com.doudi.module.util.Logs.error("隐藏桌面图标失败 " + t.getClass().getSimpleName());
         }
@@ -899,6 +907,9 @@ public final class ConfigActivity extends Activity {
     /** 官方交流群（Telegram 邀请链接）。 */
     private static final String TG_GROUP_URL = "https://t.me/+EkK13WzMKqA2NDE5";
 
+    /** 二群（QQ 群，qm.qq.com 的加群链接，手机上会唤起 QQ）。 */
+    private static final String QQ_GROUP_URL = "https://qm.qq.com/q/X93NhkXwgo";
+
     /**
      * 「关于」里的一行卡片：左边标题，右边蓝色动作文字。
      *
@@ -930,6 +941,30 @@ public final class ConfigActivity extends Activity {
         } catch (Throwable t) {
             // 一个能处理 https 的 App 都没有时，至少把链接摆出来让人手动复制
             Toast.makeText(this, "打不开链接：" + TG_GROUP_URL, Toast.LENGTH_LONG).show();
+        }
+    }
+
+    /**
+     * 打开 QQ 加群链接。
+     *
+     * <p>先直接交给系统分发：装了 QQ 会唤起 QQ，没装就落浏览器。
+     * 系统一个都接不住时再走选择器，最后才提示链接。
+     */
+    private void openQqGroup() {
+        Intent base = new Intent(Intent.ACTION_VIEW, android.net.Uri.parse(QQ_GROUP_URL));
+        base.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        try {
+            startActivity(base);
+            return;
+        } catch (Throwable first) {
+            Toast.makeText(this, "直接打开失败，尝试选择器", Toast.LENGTH_SHORT).show();
+        }
+        try {
+            Intent chooser = Intent.createChooser(base, "打开 QQ 群");
+            chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(chooser);
+        } catch (Throwable second) {
+            Toast.makeText(this, "打不开链接：" + QQ_GROUP_URL, Toast.LENGTH_LONG).show();
         }
     }
 

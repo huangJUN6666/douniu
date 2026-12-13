@@ -136,7 +136,6 @@ import com.doudi.module.hook.SessionBinder;
 import com.doudi.module.DouDiModule;
 import com.doudi.module.hook.AdModeHook;
 import com.doudi.module.hook.BalanceMask;
-import com.doudi.module.hook.FatFishHook;
 import com.doudi.module.hook.GroupAutoReply;
 import com.doudi.module.hook.HostStore;
 import com.doudi.module.hook.HostUser;
@@ -737,7 +736,7 @@ public final class PanelBuilder {
         LinearLayout list = column(ctx);
         list.addView(sectionTitle(ctx, "功能分类"));
         LinearLayout card = card(ctx);
-        card.addView(categoryRow(ctx, store, host, inHost, CAT_CHAT, "防撤回、自定义骰子、语音保存"));
+        card.addView(categoryRow(ctx, store, host, inHost, CAT_CHAT, "防撤回、自定义骰子、表情包与语音保存"));
         card.addView(divider(ctx));
         card.addView(categoryRow(ctx, store, host, inHost, CAT_VIDEO, "自动刷视频、去水印保存、内容过滤"));
         card.addView(divider(ctx));
@@ -900,11 +899,25 @@ public final class PanelBuilder {
             if (dice >= 1 && dice <= 6) {
                 ++count;
             }
+            // 语音保存也属于聊天分类。之前漏了这两项：开关明明开着，
+            // 分类卡片却显示「0 开」，看着像功能被关了，排查时很容易误判。
+            if (store.getBoolean("voice_save", false)) {
+                ++count;
+            }
+            if (store.getBoolean("sticker_save", false)) {
+                ++count;
+            }
+            if (store.getBoolean("comment_voice_save", false)) {
+                ++count;
+            }
             return count;
         }
         if (CAT_VIDEO.equals(category)) {
             int count;
             int n = count = store.getBoolean("auto_scroll", false) ? 1 : 0;
+            if (store.getBoolean(Config.KEY_SKIP_DRAMA_AD, false)) {
+                ++count;
+            }
             if (store.getBoolean("skip_ad", false)) {
                 ++count;
             }
@@ -1015,6 +1028,8 @@ public final class PanelBuilder {
             card.addView(divider(ctx));
             card.addView(toggleRow(ctx, store, "dice_value", "自定义骰子", "发骰子时固定点数，0 为关闭", () -> diceDialog(ctx, store)));
             card.addView(divider(ctx));
+            card.addView(toggleRow(ctx, store, "sticker_save", "会话表情包保存", "长按聊天里的表情 / 表情包，菜单里出现「保存表情」，可存到相册", null));
+            card.addView(divider(ctx));
             card.addView(toggleRow(ctx, store, "voice_save", "会话语音保存", "长按聊天里的语音，可保存为音频文件到 Music/DouDi", null));
             card.addView(divider(ctx));
             card.addView(toggleRow(ctx, store, "comment_voice_save", "评论语音保存", "长按评论区里的语音评论，面板里会出现「保存语音」", null));
@@ -1046,11 +1061,17 @@ public final class PanelBuilder {
                 }
             }
         } else if (CAT_FATFISH.equals(category)) {
-            card.addView(toggleRow(ctx, store, "fatfish_group_reply", "会话大肥鱼",
-                    Config.fatFishGroupReply()
-                            ? (Config.fatFishReplyAll() ? "已开启 · 所有群都会接话" : "已开启 · 只在按群开关里勾过的群接话")
-                            : "关闭 · 打开后它才会在群里接话",
-                    null));
+            if (Config.groupReplyFixing()) {
+                // 维护期间：不给开关，点了就提示，避免有人打开后又被卡住返回
+                card.addView(navRow(ctx, "会话大肥鱼", "作者正在修复中 · 暂时停用",
+                        () -> fixingTip(ctx)));
+            } else {
+                card.addView(toggleRow(ctx, store, "fatfish_group_reply", "会话大肥鱼",
+                        Config.fatFishGroupReply()
+                                ? (Config.fatFishReplyAll() ? "已开启 · 所有群都会接话" : "已开启 · 只在按群开关里勾过的群接话")
+                                : "关闭 · 打开后它才会在群里接话",
+                        null));
+            }
             card.addView(divider(ctx));
             // 2026-12-03 按需求隐藏「全部群都接」和「消息页巡逻（多群）」两行。
             // 功能代码本身保留（Config 里两个键还在，默认值不变），只是面板上不再露出来；
@@ -1090,6 +1111,12 @@ public final class PanelBuilder {
             card.addView(divider(ctx));
             card.addView(navRow(ctx, CAT_FILTER, "跳过广告 / 图文 / 直播，可加关键词、作者、低赞条件", () -> showCategoryDetail(ctx, store, host, inHost, CAT_FILTER)));
             card.addView(divider(ctx));
+            // 短剧去广告：和信息流那套「识别到就划走」不是一条路 —— 短剧贴片是播放器里的
+            // 广告位，没有条目可划，只能在广告位开关那一层关掉。文案里把这点说清楚，
+            // 免得用户以为它和「内容过滤」里的跳过广告是同一个开关。
+            card.addView(toggleRow(ctx, store, Config.KEY_SKIP_DRAMA_AD, "短剧去广告",
+                    "短剧播放页自动跳过前贴 / 中插广告；「看广告解锁」秒过，奖励照发",
+                    null));
             card.addView(divider(ctx));
             card.addView(toggleRow(ctx, store, "immersive", "沉浸播放（隐藏界面）",
                     "播放页自动隐藏顶部分类栏、底部导航和系统状态栏，上滑可临时唤出", null));
@@ -1103,12 +1130,9 @@ public final class PanelBuilder {
                     null));
             card.addView(divider(ctx));
             card.addView(toggleRow(ctx, store, "comment_image_save", "无水印保存评论区图片", "开着时，评论区长按「保存图片」存下来的是无水印原图", null));
-            // 广告模式 / 0.01 广告记录放最下面：这两项是「长期挂着不管」的开关，
-            // 平时很少改，夹在常用项中间反而挡路。
-            card.addView(divider(ctx));
-            card.addView(toggleRow(ctx, store, "ad_mode", "广告模式", "只刷广告：命中 0.01 类就停留 " + Config.adHoldSeconds() + " 秒看完并记一笔（出哪条广告由服务端决定，这里做的是喂信号）", () -> adModeDialog(ctx, store)));
-            card.addView(divider(ctx));
-            card.addView(navRow(ctx, "0.01 广告记录", AdModeHook.summary(), () -> adRecordsDialog(ctx)));
+            // 2026-12-06：广告模式 / 0.01 广告记录下线。
+            // 这两项依赖服务端竞价，客户端只能「喂信号」，实际收益不可控，
+            // 长期挂着还容易被判定异常。入口和 hook 一起停掉，代码留在原处备查。
         }
         addTo(list, (View)card);
         host.addView(wrapScroll(ctx, (View)list));
@@ -1190,14 +1214,12 @@ public final class PanelBuilder {
                         store.putBoolean("fatfish_comment", true);
                         Logs.add("大肥鱼自动刷：已同时打开自动点赞 / 自动评论");
                         // 面板是悬浮窗，不会触发 Activity.onResume，
-                        // 所以必须主动把循环拉起来，否则用户开了开关却什么都不动。
-                        FatFishHook.kick();
+                        // 所以必须主动把循环拉起来，否则用户拨了开关什么都不动。
+                        com.doudi.module.hook.FatFishHook.kick();
                         if (!Config.aiReady()) {
                             Toast.makeText(ctx, "还没配接口：只会按本地随机节奏刷，不会评论",
                                     Toast.LENGTH_LONG).show();
                         }
-                    } else {
-                        FatFishHook.stop();
                     }
                     if ((refresh = sDetailRefresh) != null) {
                         new Handler(Looper.getMainLooper()).postDelayed(refresh, 220L);
@@ -1217,13 +1239,14 @@ public final class PanelBuilder {
                     }
                 }
                 if (key.equals("fatfish_group_reply") && isChecked) {
-                    // 「总开关开了、群里却没反应」全是这一个坑：白名单是空的。
-                    // 白名单为空时直接把「全部群都接」打开，让开关和预期一致；
-                    // 想精细控制的人再自己关掉它、去按群勾。
+                    // 白名单空的时候**不要**偷偷切成「全部群都接」。
+                    // 以前就是这么干的，后果是：用户以为只开了两个群，
+                    // 实际所有群都亮着开关、AI 在几十个群里说话；
+                    // 他再去点想开的那两个，反而把它们关进了 deny。
+                    // 现在只提示，选哪几个群由用户自己在「按群开关」里勾。
                     if (Config.fatFishSessionAllow().isEmpty() && !Config.fatFishReplyAll()) {
-                        store.putBoolean("fatfish_all", true);
-                        Logs.add("会话大肥鱼：白名单是空的，已自动切到「全部群都接」");
-                        Toast.makeText(ctx, "已打开「全部群都接」，所有群都会接话", Toast.LENGTH_SHORT).show();
+                        Toast.makeText(ctx, "还没选群：点下面的「按群开关」勾选要接话的群",
+                                Toast.LENGTH_LONG).show();
                     }
                     Runnable refreshGroup = sDetailRefresh;
                     if (refreshGroup != null) {
@@ -1245,7 +1268,7 @@ public final class PanelBuilder {
                         store.putBoolean("fatfish_like", true);
                         store.putBoolean("fatfish_comment", true);
                         applyFollowPreset(store);
-                        FatFishHook.kick();
+                        com.doudi.module.hook.FatFishHook.kick();
                         Logs.add("跟随人设模式：不看设置，全部由性格决定（自动刷/点赞/评论 已同步打开）");
                         Toast.makeText(ctx, "已切到跟随人设模式：赞不赞、接不接、看多久都由它自己定",
                                 Toast.LENGTH_SHORT).show();
@@ -1262,11 +1285,11 @@ public final class PanelBuilder {
                         store.putBoolean("fatfish_like", true);
                         store.putBoolean("fatfish_comment", true);
                         store.putBoolean("follow_persona", false);
-                        FatFishHook.kick();
+                        com.doudi.module.hook.FatFishHook.kick();
                         Logs.add("设置模式：自动刷已开（点赞 / 评论同步打开，跟随人设已关）");
                     } else {
                         store.putBoolean("follow_persona", false);
-                        FatFishHook.stop();
+                        com.doudi.module.hook.FatFishHook.stop();
                     }
                     Runnable sync2 = sDetailRefresh;
                     if (sync2 != null) {
@@ -1967,8 +1990,21 @@ public final class PanelBuilder {
         });
     }
 
+    /** 会话大肥鱼停用时的统一提示。 */
+    public static void fixingTip(Context ctx) {
+        try {
+            Toast.makeText(ctx, "会话大肥鱼正在修复中，暂时停用\n作者修好会随新版本一起恢复",
+                    Toast.LENGTH_LONG).show();
+        } catch (Throwable ignored) {
+        }
+    }
+
     public static void showSessionReplyDialog(Context ctx) {
         try {
+            if (Config.groupReplyFixing()) {
+                fixingTip(ctx);
+                return;
+            }
             if (ctx instanceof Activity) {
                 groupReplyDialog(ctx, new HostStore((Context)((Activity)ctx)));
             }
@@ -1978,7 +2014,454 @@ public final class PanelBuilder {
         }
     }
 
+    /**
+     * 群聊面板入口（2026-12-06 重做为「档案模式」）。
+     *
+     * <p>旧实现 {@link #showGlobalReplyDialogOld(Context)} 完整保留：它每次打开都现场枚举
+     * 会话（服务 + 界面扫描），只扫得到当前屏幕十来个，这就是「只能看 10 个」的来源。
+     * 新面板改成读 {@code GroupRegistry} 的存档，一次识别、永久可用。
+     */
     public static void showGlobalReplyDialog(Context ctx) {
+        try {
+            if (Config.groupReplyFixing()) {
+                fixingTip(ctx);
+                return;
+            }
+            showGroupArchivePanel(ctx);
+        } catch (Throwable t) {
+            Logs.error("群聊面板打开失败 " + t.getClass().getSimpleName());
+            showGlobalReplyDialogOld(ctx);
+        }
+    }
+
+    /**
+     * 群聊档案面板。
+     *
+     * <p>排版（按用户要求，回复频率放最上面）：
+     * <pre>
+     *   标题 / 说明
+     *   回复频率  [每条都回] [三到五条回一次] [十几条回一次]
+     *   [识别全部群聊]  ← 一键扫全量，带进度条，结果永久存档
+     *   已存档 N 个群聊     全部关掉
+     *   ── 群列表（可滚动，不设上限）──
+     *   底部提示
+     * </pre>
+     *
+     * <p>只列群聊：私聊不参与自动回复，也不该出现在这里。
+     */
+    public static void showGroupArchivePanel(Context ctx) {
+        if (!(ctx instanceof Activity)) {
+            return;
+        }
+        final Activity activity = (Activity) ctx;
+        final android.os.Handler ui = new android.os.Handler(
+                android.os.Looper.getMainLooper());
+
+        LinearLayout content = new LinearLayout(ctx);
+        content.setOrientation(1);
+        content.setPadding(dp(ctx, 22.0f), 0, dp(ctx, 22.0f), dp(ctx, 6.0f));
+
+        TextView title = new TextView(ctx);
+        title.setText((CharSequence) "大肥鱼 · 群聊");
+        title.setTextSize(2, 19.0f);
+        title.setTextColor(TEXT);
+        title.setTypeface(medium());
+        content.addView((View) title);
+
+        TextView hint = new TextView(ctx);
+        hint.setText((CharSequence) "识别一次就把「会话 ID + 群号 + 群名」一起存档，之后不再重复识别。"
+                + "只列群聊，不含私聊。");
+        hint.setTextSize(2, 11.0f);
+        hint.setTextColor(SUB);
+        hint.setPadding(0, dp(ctx, 4.0f), 0, dp(ctx, 10.0f));
+        content.addView((View) hint);
+
+        // ---------- 回复频率（最上面） ----------
+        TextView rateLabel = new TextView(ctx);
+        rateLabel.setText((CharSequence) "回复频率");
+        rateLabel.setTextSize(2, 12.0f);
+        rateLabel.setTextColor(SUB);
+        rateLabel.setPadding(0, dp(ctx, 2.0f), 0, dp(ctx, 8.0f));
+        content.addView((View) rateLabel);
+
+        LinearLayout rateRow = new LinearLayout(ctx);
+        rateRow.setOrientation(0);
+        final String[] rateNames = new String[]{"每条都回", "三到五条回一次", "十几条回一次"};
+        final TextView[] chips = new TextView[rateNames.length];
+        for (int i = 0; i < rateNames.length; i++) {
+            final int value = i;
+            TextView chip = new TextView(ctx);
+            chip.setText((CharSequence) rateNames[i]);
+            chip.setTextSize(2, 12.0f);
+            chip.setGravity(17);
+            chip.setPadding(dp(ctx, 6.0f), dp(ctx, 11.0f), dp(ctx, 6.0f), dp(ctx, 11.0f));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -2, 1.0f);
+            lp.rightMargin = dp(ctx, 8.0f);
+            chip.setLayoutParams((ViewGroup.LayoutParams) lp);
+            chips[i] = chip;
+            chip.setOnClickListener(v -> {
+                Config.putIntFor("fatfish_group_rate", value);
+                for (int k = 0; k < chips.length; k++) {
+                    styleChip(chips[k], k == value);
+                }
+                Logs.add("大肥鱼群聊：回复频率改为 " + rateNames[value]);
+            });
+            rateRow.addView((View) chip);
+        }
+        for (int k = 0; k < chips.length; k++) {
+            styleChip(chips[k], k == Config.fatFishGroupRate());
+        }
+        content.addView((View) rateRow);
+        content.addView(divider(ctx));
+
+        // ---------- 识别（一次性，带进度条） ----------
+        LinearLayout scanRow = new LinearLayout(ctx);
+        scanRow.setOrientation(0);
+        scanRow.setGravity(16);
+        scanRow.setPadding(0, dp(ctx, 12.0f), 0, dp(ctx, 6.0f));
+
+        final TextView scanBtn = new TextView(ctx);
+        scanBtn.setText((CharSequence) "识别全部群聊");
+        scanBtn.setTextSize(2, 13.0f);
+        scanBtn.setTextColor(0xFFFFFFFF);
+        scanBtn.setGravity(17);
+        scanBtn.setPadding(dp(ctx, 14.0f), dp(ctx, 9.0f), dp(ctx, 14.0f), dp(ctx, 9.0f));
+        android.graphics.drawable.GradientDrawable btnBg = new android.graphics.drawable.GradientDrawable();
+        btnBg.setCornerRadius(dp(ctx, 8.0f));
+        btnBg.setColor(ACCENT);
+        scanBtn.setBackground(btnBg);
+        scanRow.addView((View) scanBtn);
+
+        final TextView scanStatus = new TextView(ctx);
+        scanStatus.setTextSize(2, 11.0f);
+        scanStatus.setTextColor(SUB);
+        scanStatus.setPadding(dp(ctx, 10.0f), 0, 0, 0);
+        scanRow.addView((View) scanStatus);
+        content.addView((View) scanRow);
+
+        final android.widget.ProgressBar bar = new android.widget.ProgressBar(
+                ctx, null, android.R.attr.progressBarStyleHorizontal);
+        bar.setMax(4);
+        bar.setProgress(0);
+        bar.setVisibility(View.GONE);
+        LinearLayout.LayoutParams barLp = new LinearLayout.LayoutParams(-1, dp(ctx, 6.0f));
+        barLp.bottomMargin = dp(ctx, 6.0f);
+        content.addView((View) bar, (ViewGroup.LayoutParams) barLp);
+
+        // ---------- 计数 + 全部关掉 ----------
+        LinearLayout countRow = new LinearLayout(ctx);
+        countRow.setOrientation(0);
+        countRow.setGravity(16);
+        countRow.setPadding(0, dp(ctx, 2.0f), 0, dp(ctx, 4.0f));
+
+        final TextView countLabel = new TextView(ctx);
+        countLabel.setTextSize(2, 12.0f);
+        countLabel.setTextColor(SUB);
+        countRow.addView((View) countLabel,
+                (ViewGroup.LayoutParams) new LinearLayout.LayoutParams(0, -2, 1.0f));
+
+        // 「已开启 N 个」：醒目一点，一眼看出这次开了几个群在自动聊
+        final TextView onLabel = new TextView(ctx);
+        onLabel.setTextSize(2, 12.0f);
+        onLabel.setTextColor(ACCENT);
+        onLabel.setPadding(0, dp(ctx, 4.0f), dp(ctx, 12.0f), dp(ctx, 4.0f));
+        countRow.addView((View) onLabel);
+
+        TextView clearAll = new TextView(ctx);
+        clearAll.setText((CharSequence) "全部关掉");
+        clearAll.setTextSize(2, 12.0f);
+        clearAll.setTextColor(0xFFE05B4A);
+        clearAll.setPadding(dp(ctx, 8.0f), dp(ctx, 4.0f), 0, dp(ctx, 4.0f));
+        clearAll.setOnClickListener(v -> {
+            // 白名单和「明确关掉」两份都清：只清 allow 的话，之前关过的群
+            // 还留在 deny 里，重新拨开会被 deny 压住，看起来像「开关不生效」。
+            Config.setFatFishSessionAllow(new java.util.LinkedHashSet<String>());
+            Config.setFatFishSessionDeny(new java.util.LinkedHashSet<String>());
+            Logs.add("大肥鱼按群：已全部关掉");
+            countLabel.setText((CharSequence) "已全部关掉");
+            onLabel.setText((CharSequence) "已开启 0 个");
+        });
+        countRow.addView((View) clearAll);
+        content.addView((View) countRow);
+
+        // ---------- 群列表 ----------
+        // 只有这块滚，上面的标题/回复频率/识别按钮**固定不动**。
+        // 以前整块内容都塞进外层 ScrollView，内容一超高它自己滚，
+        // 打开就看不到标题，第一行还被切一半。
+        final LinearLayout listBox = new LinearLayout(ctx);
+        listBox.setOrientation(1);
+        final MaxScroll listScroll = new MaxScroll(ctx,
+                (int) ((float) ctx.getResources().getDisplayMetrics().heightPixels * 0.42f));
+        listScroll.setVerticalScrollBarEnabled(false);
+        listScroll.addView((View) listBox);
+        content.addView((View) listScroll, (ViewGroup.LayoutParams) new LinearLayout.LayoutParams(-1, -2));
+
+        final Runnable[] rebuildRef = new Runnable[1];
+        final Runnable rebuild = new Runnable() {
+            @Override
+            public void run() {
+                listBox.removeAllViews();
+                // 开着的排前面，其余按最后活跃时间倒序。
+                // 之前只按时间排，就会出现「关着的夹在一堆开着的中间」。
+                java.util.List<com.doudi.module.hook.GroupRegistry.Group> groups =
+                        new java.util.ArrayList<>(com.doudi.module.hook.GroupRegistry.all());
+                groups.sort((a, b) -> {
+                    if (a == null || b == null) {
+                        return 0;
+                    }
+                    boolean ea = Config.fatFishSessionOn(a.id, a.name);
+                    boolean eb = Config.fatFishSessionOn(b.id, b.name);
+                    if (ea != eb) {
+                        return ea ? -1 : 1;
+                    }
+                    return Long.compare(b.at, a.at);
+                });
+                int shown = 0;
+                for (com.doudi.module.hook.GroupRegistry.Group g : groups) {
+                    if (g == null || !g.group) {
+                        continue;   // 只列群聊
+                    }
+                    String name = g.name == null ? "" : g.name.trim();
+                    if (name.isEmpty()) {
+                        continue;
+                    }
+                    shown++;
+                    LinearLayout row = new LinearLayout(ctx);
+                    row.setOrientation(0);
+                    row.setGravity(16);
+                    row.setPadding(0, dp(ctx, 9.0f), 0, dp(ctx, 9.0f));
+
+                    LinearLayout texts = new LinearLayout(ctx);
+                    texts.setOrientation(1);
+                    row.addView((View) texts,
+                            (ViewGroup.LayoutParams) new LinearLayout.LayoutParams(0, -2, 1.0f));
+
+                    TextView nameView = new TextView(ctx);
+                    nameView.setText((CharSequence) name);
+                    nameView.setTextSize(2, 14.0f);
+                    nameView.setTextColor(TEXT);
+                    nameView.setMaxLines(1);
+                    nameView.setEllipsize(TextUtils.TruncateAt.END);
+                    texts.addView((View) nameView);
+
+                    // 副标题：群号 + 会话 ID 尾号，方便和消息页核对
+                    StringBuilder sub = new StringBuilder();
+                    if (g.no != null && !g.no.isEmpty()) {
+                        sub.append("群号 ").append(g.no);
+                    }
+                    if (g.id != null && !g.id.isEmpty() && g.id.length() > 6) {
+                        if (sub.length() > 0) {
+                            sub.append(" · ");
+                        }
+                        sub.append("ID …").append(tail(g.id));
+                    }
+                    TextView subView = new TextView(ctx);
+                    subView.setText((CharSequence) (sub.length() == 0 ? "未记录群号" : sub.toString()));
+                    subView.setTextSize(2, 10.0f);
+                    subView.setTextColor(SUB);
+                    texts.addView((View) subView);
+
+                    final String fName = name;
+                    final String fId = g.id;
+                    ToggleSwitch toggle = new ToggleSwitch(ctx);
+                    toggle.setChecked(Config.fatFishSessionOn(g.id, name));
+                    toggle.setOnChanged(checked -> {
+                        if (checked) {
+                            Config.enableFatFishSession(g.id, fName);
+                        } else {
+                            Config.forgetFatFishSession(g.id, fName);
+                        }
+                        // 开了会话大肥鱼的群，顺手在抖音消息列表里置顶；关掉就取消。
+                        // 写库放到后台线程：主线程一次 SQL 都别停。
+                        if (fId != null && !fId.isEmpty()) {
+                            final boolean pin = checked;
+                            new Thread(new Runnable() {
+                                @Override
+                                public void run() {
+                                    com.doudi.module.hook.ImWcdb.setPinned(fId, pin);
+                                }
+                            }, "doudi-pin").start();
+                        } else {
+                            Logs.add("大肥鱼按群：" + fName + " 还没有会话 ID，置顶要等识别到 ID");
+                        }
+                        Logs.add("大肥鱼按群：" + fName + " → " + (checked ? "开" : "关"));
+                        countLabel.setText((CharSequence) ("已存档 " + shownOf() + " 个群聊"));
+                        onLabel.setText((CharSequence) ("已开启 " + onCount() + " 个"));
+                        // 拨完重排一次：开着的自动升到最上面，关掉的沉下去。
+                        // 延迟要够长（900ms）：300ms 时手指还没抬完，重排后新开关
+                        // 正好滑到指尖底下，会被 ACTION_UP 再点一次 —— 出现「开又立刻关」。
+                        if (rebuildRef[0] != null) {
+                            listBox.postDelayed(rebuildRef[0], 900L);
+                        }
+                    });
+                    row.addView((View) toggle,
+                            (ViewGroup.LayoutParams) new LinearLayout.LayoutParams(
+                                    dp(ctx, 48.0f), dp(ctx, 28.0f)));
+                    // 长按删除：OCR 认错的名字（比如「让你们下载快点」）用户自己删一次，
+                    // 记进忽略表，以后识别也不会再加回来。
+                    row.setOnLongClickListener(v -> {
+                        new android.app.AlertDialog.Builder(ctx)
+                                .setTitle("从群列表里删掉？")
+                                .setMessage(name + "\n\n删掉后不会再出现在这里，识别也不会加回来。")
+                                .setPositiveButton("删掉", (d, w) -> {
+                                    com.doudi.module.hook.GroupRegistry.ignore(name);
+                                    if (rebuildRef[0] != null) {
+                                        rebuildRef[0].run();
+                                    }
+                                })
+                                .setNegativeButton("取消", null)
+                                .show();
+                        return true;
+                    });
+                    listBox.addView((View) row);
+                    listBox.addView(divider(ctx));
+                }
+                if (shown == 0) {
+                    TextView empty = new TextView(ctx);
+                    empty.setText((CharSequence) "还没有存档。点上面的「识别全部群聊」，"
+                            + "扫一次就会把群全部记下来。");
+                    empty.setTextSize(2, 12.0f);
+                    empty.setTextColor(SUB);
+                    empty.setPadding(0, dp(ctx, 14.0f), 0, dp(ctx, 10.0f));
+                    listBox.addView((View) empty);
+                }
+                countLabel.setText((CharSequence) ("已存档 " + shown + " 个群聊"));
+                onLabel.setText((CharSequence) ("已开启 " + onCount() + " 个"));
+            }
+        };
+
+        rebuildRef[0] = rebuild;
+
+        TextView tip = new TextView(ctx);
+        tip.setText((CharSequence) "存档只读、不改抖音数据。群名/群号有变化时，点一次「识别全部群聊」更新即可。");
+        tip.setTextSize(2, 10.0f);
+        tip.setTextColor(SUB);
+        tip.setLineSpacing((float) dp(ctx, 3.0f), 1.0f);
+        tip.setPadding(0, dp(ctx, 12.0f), 0, dp(ctx, 4.0f));
+        content.addView((View) tip);
+
+        // 打开面板先把「开关」和「白名单」对齐：退群的清掉、缺 ID/群名的补齐
+        com.doudi.module.hook.GroupRegistry.reconcileSessions();
+        rebuild.run();
+
+        // 识别期间盖一层透明遮罩：面板点不动，只有底部「关闭」还能按（留个逃生口）。
+        android.widget.FrameLayout root = new android.widget.FrameLayout(ctx);
+        root.addView((View) content, (ViewGroup.LayoutParams) new android.widget.FrameLayout.LayoutParams(-1, -2));
+        final View shield = new View(ctx);
+        shield.setBackgroundColor(0x33000000);
+        shield.setClickable(true);
+        shield.setFocusable(true);
+        shield.setVisibility(View.GONE);
+        root.addView((View) shield, (ViewGroup.LayoutParams) new android.widget.FrameLayout.LayoutParams(-1, -1));
+
+        final Dialog dlg = sheet(ctx, "", (View) root, null, null, "关闭", null, 0.86f);
+        final Dialog dialog = dlg;
+        scanBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (!scanBtn.isEnabled()) {
+                    return;
+                }
+                scanBtn.setEnabled(false);
+                scanBtn.setText((CharSequence) "识别中…");
+                shield.setVisibility(View.VISIBLE);
+                content.setAlpha(0.55f);
+                if (dialog != null) {
+                    dialog.setCancelable(false);
+                    dialog.setCanceledOnTouchOutside(false);
+                }
+                bar.setVisibility(View.VISIBLE);
+                bar.setProgress(0);
+                scanStatus.setText((CharSequence) "正在读取会话表…");
+                final long t0 = android.os.SystemClock.uptimeMillis();
+                final ClassLoader cl = ctx.getClassLoader();
+                new Thread(new Runnable() {
+                    @Override
+                    public void run() {
+                        final java.util.List<com.doudi.module.hook.GroupRegistry.Group> found =
+                                com.doudi.module.hook.GroupRegistry.discover(cl, activity,
+                                        new com.doudi.module.hook.GroupRegistry.Progress() {
+                                            @Override
+                                            public void onStep(int done, int total, String label) {
+                                                final int d = done;
+                                                final int t = total;
+                                                final String l = label;
+                                                ui.post(new Runnable() {
+                                                    @Override
+                                                    public void run() {
+                                                        bar.setMax(t);
+                                                        bar.setProgress(d);
+                                                        scanStatus.setText((CharSequence) l);
+                                                    }
+                                                });
+                                            }
+                                        });
+                        ui.post(new Runnable() {
+                            @Override
+                            public void run() {
+                                long used = android.os.SystemClock.uptimeMillis() - t0;
+                                // 就算只花了 80ms 也要让人看见进度走过一遍，否则会以为没识别
+                                long wait = Math.max(0L, 1100L - used);
+                                ui.postDelayed(new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        bar.setVisibility(View.GONE);
+                                        shield.setVisibility(View.GONE);
+                                        content.setAlpha(1.0f);
+                                        scanBtn.setEnabled(true);
+                                        scanBtn.setText((CharSequence) "重新识别全部群聊");
+                                        if (dialog != null) {
+                                            dialog.setCancelable(true);
+                                            dialog.setCanceledOnTouchOutside(true);
+                                        }
+                                        int withNo = 0;
+                                        for (com.doudi.module.hook.GroupRegistry.Group g : found) {
+                                            if (g != null && g.no != null && !g.no.isEmpty()) {
+                                                withNo++;
+                                            }
+                                        }
+                                        com.doudi.module.hook.GroupRegistry.reconcileSessions();
+                                        scanStatus.setText((CharSequence) ("✓ 识别完成："
+                                                + found.size() + " 个群聊，"
+                                                + withNo + " 个有群号"));
+                                        rebuild.run();
+                                    }
+                                }, wait);
+                            }
+                        });
+                    }
+                }, "doudi-group-scan").start();
+            }
+        });
+    }
+
+    /** 已经打开「会话大肥鱼」的群数量 */
+    private static int onCount() {
+        int n = 0;
+        for (com.doudi.module.hook.GroupRegistry.Group g
+                : com.doudi.module.hook.GroupRegistry.all()) {
+            if (g == null || !g.group) {
+                continue;
+            }
+            if (Config.fatFishSessionOn(g.id, g.name)) {
+                n++;
+            }
+        }
+        return n;
+    }
+
+    /** 存档里群聊的数量（面板里拨开关后刷新标题用） */
+    private static int shownOf() {        int n = 0;
+        for (com.doudi.module.hook.GroupRegistry.Group g
+                : com.doudi.module.hook.GroupRegistry.all()) {
+            if (g != null && g.group && g.name != null && !g.name.trim().isEmpty()) {
+                n++;
+            }
+        }
+        return n;
+    }
+
+    private static void showGlobalReplyDialogOld(Context ctx) {
         LinearLayout content = new LinearLayout(ctx);
         content.setOrientation(1);
         content.setPadding(dp(ctx, 22.0f), 0, dp(ctx, 22.0f), dp(ctx, 6.0f));
@@ -1989,8 +2472,8 @@ public final class PanelBuilder {
         title.setTypeface(medium());
         content.addView((View)title);
         TextView hint = new TextView(ctx);
-        hint.setText((CharSequence)"只列消息页最上面 10 个群（谁刚发了消息谁就在上面），"
-                + "顺序和消息页完全一致。\n想看新的群：回消息页滑一下再点这个按钮，列表会重新读。");
+        hint.setText((CharSequence)"列的是消息页当前屏幕上的所有群，顺序和消息页完全一致；"
+                + "已开启但不在这屏的群会补在下面。\n想看更多：回消息页往下滑一点再点这个按钮。");
         hint.setTextSize(2, 11.0f);
         hint.setTextColor(SUB);
         hint.setPadding(0, dp(ctx, 4.0f), 0, dp(ctx, 8.0f));
@@ -2027,7 +2510,55 @@ public final class PanelBuilder {
         HashSet<String> usedIds = new HashSet<String>();
         HashSet<String> filledNames = new HashSet<String>();
         int scannedCount = 0;
+        boolean fromService = false;
+        // 首选：直接问宿主的会话服务要「所有会话的 id + 名字」。
+        //
+        // 这才是「精准」的来源：id 是抖音自己的 conversationId，一个会话一条，
+        // 不存在 OCR 认错名字、两个群对到同一个 id、摘要被当成群名这些问题。
+        // 界面扫描只在服务不可用时兜底（老版本 / 服务被裁剪）。
         if (ctx instanceof Activity) {
+            try {
+                Activity activity = (Activity) ctx;
+                java.util.List<com.doudi.module.hook.ForwardPicker.Conv> convs =
+                        com.doudi.module.hook.ForwardPicker
+                                .loadFromService(activity.getClassLoader());
+                if (convs.size() >= 3) {
+                    for (com.doudi.module.hook.ForwardPicker.Conv conv : convs) {
+                        String id = conv.id;
+                        if (id == null || id.isEmpty() || !usedIds.add(id)) {
+                            continue;
+                        }
+                        String name = MessageListScanner.normalize(conv.name);
+                        if (!Config.usableSessionName(name)) {
+                            name = MessageListScanner.normalize(Config.sessionNameOf(id));
+                        }
+                        if (!Config.usableSessionName(name)) {
+                            // 名字还没学到：用 id 尾号占位，至少这条会话是真实存在的，
+                            // 用户拨开之后进群一次就会把名字补上。
+                            name = "会话 " + tail(id);
+                        } else {
+                            // 2026-12-06：会话服务给的「id + 群名」是权威的，立刻落一份到
+                            // 「见过的会话」。
+                            //
+                            // 不这么做的话：白名单只存 name:群名（id 会变，存 id 重启就失效），
+                            // 消息进来时却只拿得到会话 id。两边要闭合，全靠
+                            // Config.sessionNameLoose(id) 反查出群名 —— 而这份映射以前
+                            // 只有「真的点进过那个群、读到标题」才会有。
+                            // 于是在消息页直接拨开的群，一条消息都匹配不上白名单，
+                            // 表现就是「消息页开会话大肥鱼，识别不到群聊」。
+                            // trusted=true：这是宿主自己的会话名，优先级高于消息里的昵称。
+                            Config.rememberSession(id, name, true);
+                        }
+                        rows.add(new String[]{name, id, "0"});
+                    }
+                    fromService = !rows.isEmpty();
+                    Logs.add("大肥鱼按群：会话服务返回 " + convs.size()
+                            + " 个，取到名字 " + rows.size());
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        if (!fromService && ctx instanceof Activity) {
             try {
                 Activity activity = (Activity) ctx;
                 View decor = activity.getWindow() == null ? null
@@ -2035,7 +2566,7 @@ public final class PanelBuilder {
                 // 只取前 10：消息页是「谁刚发消息谁排最上面」，
                 // 取前 10 就等于「最近在聊的 10 个群」。以前全取，几十个群混在一起，
                 // 加上历史缓存里的脏名字，用户根本认不出哪个是哪个。
-                java.util.List<MessageListScanner.Item> scanned = MessageListScanner.scan(decor, 10);
+                java.util.List<MessageListScanner.Item> scanned = MessageListScanner.scan(decor, 0);
                 scannedCount = scanned.size();
                 StringBuilder probe = new StringBuilder();
                 for (MessageListScanner.Item item : scanned) {
@@ -2092,14 +2623,53 @@ public final class PanelBuilder {
                     || !MessageListScanner.plausibleName(value)) {
                 continue;   // 「在线」「3条新消息」「@某某」这类历史脏名字，不再显示
             }
+            // 这里只补「已经开了」的群。
+            //
+            // seen 是「历史上见过一次的会话」，退群、改名、曾经的单聊、扫描误读的
+            // 都会留在里面。以前靠「名字像不像」来决定列不列，结果列表里冒出用户
+            // 根本不认识的会话（原话：「为什么下面会有一个北海？我会话里没这个」）。
+            // 现在只认一条硬标准：**在白名单里开着**。已开但不在这屏的群必须列出来，
+            // 否则没法关；没开的群一律不列 —— 想看它，用「锁定群 ID」绑一次就好。
+            if (!allow.contains(allowId) && !allow.contains("name:" + value)) {
+                continue;
+            }
             if (!filledNames.add(value)) {
                 continue;   // 同一个群名只留一行，避免「两行一开一关」
             }
-            if (rows.size() >= 10) {
+            if (rows.size() >= 30) {
                 break;      // 只看最近活跃的 10 个群，和消息页顶部对得上
             }
             rows.add(new String[]{value, allowId, "0"});
             usedIds.add(allowId);
+        }
+
+        // 白名单里还有、但上面两轮都没覆盖到的条目（手填的群号、还没配上名字的会话 id）
+        // 必须照样列出来。
+        //
+        // 不列会出现什么：标题写「现在开着 2 个群」，列表里只有一个 ——
+        // 用户以为是设置丢了。实际上另一个是「群号 813035530927」这种还没绑上
+        // 会话 id 的条目，靠消息页扫描永远扫不出来。给它一行，至少能看见、能关掉。
+        for (String key : allow) {
+            if (key == null || key.isEmpty()) {
+                continue;
+            }
+            boolean isName = key.startsWith("name:");
+            String pure = isName ? key.substring(5) : key;
+            boolean already = isName
+                    ? filledNames.contains(MessageListScanner.normalize(pure))
+                    : usedIds.contains(pure);
+            if (already) {
+                continue;
+            }
+            if (rows.size() >= 40) {
+                break;
+            }
+            String label = isName ? pure : ("群号 " + pure);
+            rows.add(new String[]{label, isName ? null : pure, "0"});
+            filledNames.add(MessageListScanner.normalize(pure));
+            if (!isName) {
+                usedIds.add(pure);
+            }
         }
 
         if (rows.isEmpty()) {
@@ -2114,9 +2684,26 @@ public final class PanelBuilder {
         final Dialog[] sheetHolder = new Dialog[1];
         // 开着的群一多，逐个拨很容易漏一个，结果「以为关了还在回」。
         // 给一个一次全关的口子。
+        // 用数组接住这个 TextView：开关拨完必须立刻改数字，否则用户关掉一个，
+        // 标题还写着「开着 2 个群」，看起来就像没关成功。
+        final TextView[] clearAllRef = new TextView[1];
+        final Runnable refreshCount = () -> {
+            TextView view = clearAllRef[0];
+            if (view == null) {
+                return;
+            }
+            int count = Config.countActiveGroups(allow);
+            if (count <= 0) {
+                view.setVisibility(View.GONE);
+                return;
+            }
+            view.setVisibility(View.VISIBLE);
+            view.setText((CharSequence) ("全部关掉（现在开着 " + count + " 个群）"));
+        };
         if (!allow.isEmpty()) {
             TextView clearAll = new TextView(ctx);
-            clearAll.setText((CharSequence)("全部关掉（现在开着 " + allow.size() + " 个群）"));
+            clearAllRef[0] = clearAll;
+            refreshCount.run();
             clearAll.setTextSize(2, 12.0f);
             clearAll.setTextColor(0xFFF87171);
             clearAll.setPadding(0, dp(ctx, 2.0f), 0, dp(ctx, 10.0f));
@@ -2144,6 +2731,28 @@ public final class PanelBuilder {
         manualBind.setPadding(0, dp(ctx, 2.0f), 0, dp(ctx, 10.0f));
         manualBind.setOnClickListener(v -> showBindByIdDialog(ctx, allow));
         content.addView((View)manualBind);
+
+        // 一键把屏幕上这些群的真实会话 id 认下来（点进去读 id 再退回来）。
+        // 有了 id，群就「锁死」了：以后不管它在不在消息页顶部、名字有没有变，
+        // 都能按 id 精确找到它，不用每次翻消息页。
+        TextView lockAll = new TextView(ctx);
+        lockAll.setText((CharSequence)("锁定当前屏幕的群 ID（点一次，约 " + Math.max(1,
+                rows.size()) + " 个 × 4 秒）"));
+        lockAll.setTextSize(2, 12.0f);
+        lockAll.setTextColor(0xFF34D399);
+        lockAll.setPadding(0, dp(ctx, 2.0f), 0, dp(ctx, 12.0f));
+        lockAll.setOnClickListener(v -> {
+            if (sheetHolder[0] != null) {
+                sheetHolder[0].dismiss();
+            }
+            if (ctx instanceof Activity) {
+                SessionBinder.lockScreen((Activity) ctx, rows);
+                android.widget.Toast.makeText(ctx,
+                        (CharSequence)"开始逐个进群认 ID，别操作手机，约 4 秒一个",
+                        android.widget.Toast.LENGTH_LONG).show();
+            }
+        });
+        content.addView((View)lockAll);
         HashSet<String> shownNames = new HashSet<String>();
         int rowCount = 0;
         for (String[] entry : rows) {
@@ -2189,24 +2798,25 @@ public final class PanelBuilder {
             }
             final String key = id != null ? id : ("name:" + name);
             ToggleSwitch toggle = new ToggleSwitch(ctx);
-            toggle.setChecked(allow.contains(key));
+            // 回读状态必须和回复链路同一套判定：allow 里可能是 name:群名，
+            // 也可能只有会话 id，只比一个 key 会把「其实开着」显示成关。
+            toggle.setChecked(Config.fatFishSessionOn(id, name));
             toggle.setOnChanged(checked -> {
-                java.util.Set<String> deny = new java.util.LinkedHashSet<>(Config.fatFishSessionDeny());
                 if (checked) {
+                    // 打开：allow 里 id 和 name:群名 都写一份，同时清掉 deny 里
+                    // 这个群的所有形态（含上一次关它留下的 name: 条目）。
+                    Config.enableFatFishSession(id, name);
                     allow.add(key);
-                    deny.remove(key);       // 重新打开：同时撤掉「明确关闭」
-                    // 只加这一条。以前是「整份名单写回」，而 allow 是打开面板时的
-                    // 快照 —— 别处刚加的群会被这份旧快照抹掉，抹空之后还会顺手
-                    // 把总开关关掉，表现就是「刚开好，它自己又关了」。
-                    Config.addFatFishSession(key);
                 } else {
+                    // 关掉：写 deny 优先级最高，并把 allow 里同群所有形态删净。
+                    Config.forgetFatFishSession(id, name);
                     allow.remove(key);
-                    deny.add(key);          // 关掉：记进否定名单，连「全部群都接」也压得住
-                    Config.removeFatFishSession(key);
                 }
-                Config.setFatFishSessionDeny(deny);
                 Logs.add("大肥鱼按群：" + name + " → " + (checked ? "开" : "关")
                         + (checked ? "" : "（明确关闭，全部群模式下也不回）"));
+                // 拨完立刻改标题上的数字：不同步的话，用户关掉一个，
+                // 标题还写着「开着 N 个群」，看起来就像没关成功。
+                refreshCount.run();
                 // 还没绑定会话 id：替用户点进这个群一次，把 id 认下来
                 if (checked && id == null && rowTop > 0 && ctx instanceof Activity) {
                     Activity activity = (Activity) ctx;
@@ -2312,7 +2922,7 @@ public final class PanelBuilder {
             Config.rememberSession(currentId, GroupAutoReply.nameOnly(label));
         }
         final boolean[] enabled = new boolean[]{currentId != null && !currentId.isEmpty()
-                && Config.fatFishSessionAllow().contains(currentId)};
+                && Config.fatFishSessionOn(currentId, GroupAutoReply.nameOnly(label))};
 
         // 标题行：左边标题，右上角就是那个大开关
         LinearLayout head = new LinearLayout(ctx);
@@ -2359,32 +2969,28 @@ public final class PanelBuilder {
 
         // 开关、这一行、频率：全都是点了立刻写盘，没有保存按钮
         final Runnable apply = () -> {
-            java.util.Set<String> allow =
-                    new java.util.LinkedHashSet<String>(Config.fatFishSessionAllow());
-            // 除了会话 id，再按群名记一份：抖音的会话 id 在「双人群」和
-            // 「群聊」之间还会变（0:1:<uid>:<uid> 和纯数字是两种形态），
-            // 只记 id 的话换个形态就认不出来了。名字是同一份，兜得住。
-            String bare = label.replaceAll("\\s*[(（]\\d+[)）]\\s*$", "").trim();
-            // 只增删这一条，不整份写回：整份写回会抹掉别处刚加的群，
-            // 抹空之后旧代码还会顺手关掉总开关 —— 「自己关了」就是这么来的。
+            // 一个群只有一个权威状态：
+            //   开 = 从 deny 里摘掉 + 在 allow 里（id 和 name: 两种写法都写，换 id 形态也認得）；
+            //   关 = 写进 deny + 把 allow 里所有同义写法清干净。
+            //
+            // 以前关闭只删 allow，而「全部群都接」打开时真正生效的是 deny ——
+            // 于是「明明关了它还在这个群回话」，看起来像有残留。
             if (enabled[0]) {
-                allow.add(currentId);
-                Config.addFatFishSession(currentId);
-                if (!bare.isEmpty()) {
-                    allow.add("name:" + bare);
-                    Config.addFatFishSession("name:" + bare);
-                }
+                Config.allowFatFishSession(currentId, label);
             } else {
-                allow.remove(currentId);
-                Config.removeFatFishSession(currentId);
-                if (!bare.isEmpty()) {
-                    allow.remove("name:" + bare);
-                    Config.removeFatFishSession("name:" + bare);
-                }
+                Config.forgetFatFishSession(currentId, label);
             }
+            // 以盘上的结果为准刷新，不拿本地快照猜。
+            enabled[0] = Config.fatFishSessionOn(currentId, GroupAutoReply.nameOnly(label));
             refresh.run();
             Logs.add("会话大肥鱼：" + label + " → " + (enabled[0] ? "开启" : "关闭")
                     + "（id=" + tail(currentId) + "）");
+            // 关掉这个开关时，AI 可能刚好把输入框点开了 —— 软键盘还挂在页面上，
+            // 用户按返回第一下只会收起输入法，看起来就是「开关关了还是返回不了」。
+            if (!enabled[0]) {
+                GroupAutoReply.hideIme();
+            }
+            com.doudi.module.hook.SessionPatrol.syncWithConfig();
         };
 
         toggle.setOnChanged(checked -> {
@@ -2484,6 +3090,10 @@ public final class PanelBuilder {
     }
 
     private static void sessionPicker(Context ctx, Store store) {
+        if (Config.groupReplyFixing()) {
+            fixingTip(ctx);
+            return;
+        }
         LinearLayout content = new LinearLayout(ctx);
         content.setOrientation(1);
         content.setPadding(dp(ctx, 20.0f), dp(ctx, 8.0f), dp(ctx, 20.0f), dp(ctx, 4.0f));
@@ -2640,7 +3250,7 @@ public final class PanelBuilder {
             selected = i;
         }
         TextView today = new TextView(ctx);
-        today.setText((CharSequence)("本次已评 " + FatFishHook.runComments() + " 条 · 每次运行的上限见下面 · 当前：" + Config.commentTargetName()));
+        today.setText((CharSequence)("今日已评 " + Config.commentUsedToday() + " 条 · 每次运行的上限见下面 · 当前：" + Config.commentTargetName()));
         today.setTextSize(2, 12.0f);
         today.setTextColor(SUB);
         today.setPadding(0, 0, 0, dp(ctx, 4.0f));
@@ -3337,7 +3947,6 @@ public final class PanelBuilder {
                     out.write(root.toString(2).getBytes("UTF-8"));
                     out.close();
                     store.putString("fatfish_preset", id);
-                    FatFishHook.onPersonaChanged();
                     Logs.add("AI 写人设：" + name + "（" + target.getAbsolutePath() + "）");
                 } catch (Throwable t) {
                     error = t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage();
@@ -3443,7 +4052,6 @@ public final class PanelBuilder {
             if (store != null) {
                 store.putString("fatfish_preset", pending[0]);
             }
-            FatFishHook.onPersonaChanged();
             sPendingPersona = null;
             Logs.add("人设已保存：" + pending[1] + "（" + target.getAbsolutePath() + "）");
             Toast.makeText(ctx, "保存成功：" + pending[1], Toast.LENGTH_SHORT).show();
@@ -3513,10 +4121,6 @@ public final class PanelBuilder {
         row.setOnClickListener(v -> {
             store.putString("fatfish_preset", id);
             Logs.add("大肥鱼人设 → " + name);
-            // 人设是每条视频现读的（Config.fatFishPersona），不需要等；
-            // 但「看哪条视频几秒」的缓存是按视频指纹存的，换人要清掉，
-            // 否则滑回看过的视频还是按上一个人的口味。
-            FatFishHook.onPersonaChanged();
             if (holder[0] != null) {
                 holder[0].dismiss();
             }
@@ -3952,8 +4556,12 @@ public final class PanelBuilder {
 
     /** 卡片上方的间距，紧跟在牛系列下面时用。 */
     private static void addWithTopGap(LinearLayout list, View child, Context ctx, float gapDp) {
+        // 左右边距必须和 addTo() 一样给 16dp。
+        // 原来这里只设了 topMargin、左右是 0，于是「交流群组 2」这张卡比同一列里
+        // 其它卡片左右各宽 16dp（一共 32dp），看起来就是「没对齐」。
+        int side = dp(ctx, 16.0f);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
-        lp.topMargin = dp(ctx, gapDp);
+        lp.setMargins(side, dp(ctx, gapDp), side, 0);
         list.addView(child, (ViewGroup.LayoutParams)lp);
     }
 
@@ -5628,6 +6236,15 @@ public final class PanelBuilder {
     }
 
     private static Dialog sheet(Context ctx, String title, View body, String negative, Runnable onNegative, String positive, Runnable onPositive) {
+        return sheet(ctx, title, body, negative, onNegative, positive, onPositive, 0.56f);
+    }
+
+    /**
+     * @param heightRatio 外层滚动区最多占屏幕高度的比例。
+     *                    群档案面板要「头部固定 + 列表单独滚」，所以给它 0.85，
+     *                    让整块内容能完整装下，外层根本不需要滚。
+     */
+    private static Dialog sheet(Context ctx, String title, View body, String negative, Runnable onNegative, String positive, Runnable onPositive, float heightRatio) {
         LinearLayout card = new LinearLayout(ctx);
         card.setOrientation(1);
         card.setPadding(0, dp(ctx, 14.0f), 0, dp(ctx, 14.0f));
@@ -5647,14 +6264,22 @@ public final class PanelBuilder {
             card.addView((View)head);
         }
         tintFields(body);
-        MaxScroll scroll = new MaxScroll(ctx, (int)((float)ctx.getResources().getDisplayMetrics().heightPixels * 0.56f));
+        MaxScroll scroll = new MaxScroll(ctx, (int)((float)ctx.getResources().getDisplayMetrics().heightPixels * heightRatio));
         scroll.addView(body);
         LinearLayout.LayoutParams bodyLp = new LinearLayout.LayoutParams(-1, -2);
         bodyLp.topMargin = dp(ctx, 14.0f);
         card.addView((View)scroll, (ViewGroup.LayoutParams)bodyLp);
-        // 列表长了以后，ScrollView 会为了露出「当前选中项」自己往下滚，
-        // 结果第一行被顶到看不见的地方。这里强制回到顶部，打开就看到第一个人设。
-        scroll.postDelayed(() -> scroll.scrollTo(0, 0), 350L);
+        // 列表长了以后，ScrollView 会为了露出「当前选中/获得焦点的那一行」自己往下滚，
+        // 结果打开就是半截，标题和「识别全部群聊」全被顶上去（用户原话：打开就给我拉到最顶）。
+        // 一次不够：内容还在陆续布局，行高要几帧才定下来，所以分几个时间点各回一次顶。
+        final MaxScroll topScroll = scroll;
+        final android.os.Handler sh = new android.os.Handler(android.os.Looper.getMainLooper());
+        for (long delay : new long[]{0L, 60L, 160L, 320L, 600L, 1000L, 1600L}) {
+            sh.postDelayed(() -> {
+                topScroll.clearFocus();
+                topScroll.scrollTo(0, 0);
+            }, delay);
+        }
         LinearLayout actions = new LinearLayout(ctx);
         actions.setOrientation(0);
         actions.setPadding(dp(ctx, 17.0f), 0, dp(ctx, 17.0f), 0);
@@ -6247,6 +6872,18 @@ public final class PanelBuilder {
             if (this.maxHeight > 0 && this.getMeasuredHeight() > this.maxHeight) {
                 this.setMeasuredDimension(this.getMeasuredWidth(), this.maxHeight);
             }
+        }
+
+        /**
+         * 不要为了「露出获得焦点的子 View」自动滚动。
+         *
+         * <p>面板一打开就往下偏半行、标题被切掉，就是这套机制干的：
+         * 列表里某个开关/可点行拿到焦点，ScrollView 立刻把它滚进可视区，
+         * 结果整块内容被顶上去。这里直接吃掉，滚动只由用户手指决定。
+         */
+        @Override
+        public void requestChildFocus(android.view.View child, android.view.View focused) {
+            // 故意不调用 super
         }
     }
 
