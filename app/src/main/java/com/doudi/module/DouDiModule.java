@@ -34,9 +34,22 @@ public final class DouDiModule extends XposedModule {
     public static final String PKG_LITE = "com.ss.android.ugc.aweme.lite";
     /** 抖音火山版 */
     public static final String PKG_HUOSHAN = "com.ss.android.ugc.live";
+    /** 抖音精选版 */
+    public static final String PKG_YUMME = "com.ss.android.yumme.video";
+    /** 红果免费短剧 */
+    public static final String PKG_HONGGUO = "com.phoenix.read";
 
     /** 当前注入的宿主包名；面板、日志目录、版本号都要用真实值，不能写死。 */
     private static volatile String sPackage = PKG_DOUYIN;
+
+    /** 当前进程名（onModuleLoaded 从框架拿）。用于把其他宿主的注入限定在主进程。 */
+    private static volatile String sProcessName = "";
+
+    /** 是否主进程：进程名 == 包名；框架没给进程名时按主进程放行（不误伤）。 */
+    private static boolean isMainProcess(String pkg) {
+        String p = sProcessName;
+        return p == null || p.isEmpty() || p.equals(pkg);
+    }
 
     private static volatile DouDiModule instance;
     /** Vector 会对同一个包触发多次 onPackageReady，功能只能装一遍，否则 hook 会叠层。 */
@@ -62,6 +75,16 @@ public final class DouDiModule extends XposedModule {
         return PKG_HUOSHAN.equals(sPackage);
     }
 
+    /** 是否抖音精选版。 */
+    public static boolean isYumme() {
+        return PKG_YUMME.equals(sPackage);
+    }
+
+    /** 是否红果免费短剧。 */
+    public static boolean isHongguo() {
+        return PKG_HONGGUO.equals(sPackage);
+    }
+
     /**
      * 是否「裁剪版宿主」：极速版和火山版都是从正式版裁出来的，
      * 两者都缺正式版特有的一些类（内容过滤 / 语音转发 / 保存类）。
@@ -76,7 +99,8 @@ public final class DouDiModule extends XposedModule {
     /** 是否本模块支持的宿主。 */
     public static boolean isTarget(String packageName) {
         return PKG_DOUYIN.equals(packageName) || PKG_LITE.equals(packageName)
-                || PKG_HUOSHAN.equals(packageName);
+                || PKG_HUOSHAN.equals(packageName) || PKG_YUMME.equals(packageName)
+                || PKG_HONGGUO.equals(packageName);
     }
 
     /** 版本闸门的「只记一次」标记：每个进程第一次对不上时写一条就够。 */
@@ -140,6 +164,19 @@ public final class DouDiModule extends XposedModule {
     @Override
     public void onModuleLoaded(ModuleLoadedParam param) {
         instance = this;
+        try {
+            if (param.getProcessName() != null) {
+                sProcessName = param.getProcessName();
+            }
+        } catch (Throwable ignored) {
+        }
+        // 自检引擎要的框架信息：API 版本 / 框架名与版本 / 进程名
+        try {
+            com.doudi.module.diag.SelfCheck.attachFramework(
+                    getApiVersion(), getFrameworkName(), getFrameworkVersion(),
+                    param.getProcessName());
+        } catch (Throwable ignored) {
+        }
         Log.i(TAG, "模块已加载 process=" + param.getProcessName()
                 + " api=" + getApiVersion()
                 + " framework=" + getFrameworkName() + " " + getFrameworkVersion());
@@ -157,9 +194,52 @@ public final class DouDiModule extends XposedModule {
             return;
         }
 
+        // 轻量模式（v2.14）：非抖音宿主只在主进程注入。
+        // 极速版 / 火山版 / 精选 / 红果 都有 :push、:sandboxed_process 等子进程；
+        // 每个进程都装整套钩子（DexKit 扫 APK、若干常驻线程、主线程定时扫描）会让
+        // 这些应用启动和切换明显发卡。子进程既没有界面也用不到面板，直接跳过。
+        if (!PKG_DOUYIN.equals(param.getPackageName())
+                && !isMainProcess(param.getPackageName())) {
+            Log.i(TAG, "非抖音宿主仅主进程注入，跳过进程 " + sProcessName);
+            return;
+        }
+
         // 先接上配置：下面无论走哪条路都要写文件日志，
         // 而 Logs 要靠 Config 拿到宿主上下文，attach 之前写不进沙盒。
         Config.attach(this);
+
+        // 授权校验核心：把模块 APK 路径登记给 native 加载器（宿主进程的 native 搜索路径
+        // 里没有模块自己的 lib 目录，需要时从模块 APK 里解出 libdouniu_core.so）。
+        try {
+            android.content.pm.ApplicationInfo mai = getModuleApplicationInfo();
+            com.doudi.module.guard.LicenseGuard.prepare(Config.context(),
+                    mai == null ? null : mai.sourceDir);
+        } catch (Throwable t) {
+            Log.w(TAG, "授权核心登记失败", t);
+        }
+
+        // 君臣关系（勾选校验）：接上模块实例，入口判定时要靠它读远程 prefs
+        // （模块 App 读框架作用域后写进去的勾选结果）。
+        // 放在版本闸门之前：版本对不上只说明宿主升级了，不代表用户没勾选这个宿主。
+        try {
+            com.doudi.module.hook.HostGate.attach(this);
+        } catch (Throwable t) {
+            Log.w(TAG, "勾选校验接入失败", t);
+        }
+
+        // 解锁门控：非抖音宿主必须是已同步的 VIP 才允许注入。
+        // scope.list 只固定了抖音；另外 4 个应用即使被手动勾进 LSPosed 作用域，
+        // 未捐赠（vipSynced=false）时这里直接返回，一个 hook 都不装，等于完全不生效。
+        if (!PKG_DOUYIN.equals(param.getPackageName())
+                && !com.doudi.module.hook.HostGate.vipSynced()) {
+            Log.i(TAG, "未捐赠，已禁止在 " + param.getPackageName() + " 生效");
+            try {
+                com.doudi.module.util.Logs.add("未捐赠：已禁止在 "
+                        + param.getPackageName() + " 生效（捐赠开启全部功能后重启生效）");
+            } catch (Throwable ignored) {
+            }
+            return;
+        }
 
         // 版本闸门：只在实测过的宿主版本上注入。
         // 抖音一升级，混淆映射整体变化，继续注入只会产生「功能静默失效」或者「把宿主改崩」，
@@ -202,8 +282,56 @@ public final class DouDiModule extends XposedModule {
         sPackage = param.getPackageName();
         boolean lite = isLite();
         boolean coreOnly = isCoreHost();
+        // DEX 自检要的宿主信息：包名 / 版本 / ClassLoader / APK 路径。
+        // 必须在下面任何 install 之前登记，否则自检页一开始拿不到锚点上下文。
+        try {
+            com.doudi.module.diag.SelfCheck.attachHost(
+                    sPackage, versionNameOf(param), hostCode, codeKnown,
+                    param.getClassLoader(), sourceDir(param));
+        } catch (Throwable ignored) {
+        }
+        // 自检取证：历史退出原因（后台读） + 主线程看门狗（抓卡顿堆栈），都不能影响宿主启动
+        try {
+            com.doudi.module.diag.ExitReasonRecorder.record();
+        } catch (Throwable ignored) {
+        }
+        try {
+            com.doudi.module.diag.MainThreadWatchdog.install();
+        } catch (Throwable ignored) {
+        }
         Log.i(TAG, "命中宿主 " + sPackage
-                + (lite ? "（极速版）" : (isHuoshan() ? "（火山版）" : "")) + "，开始安装功能");
+                + (lite ? "（极速版）" : (isHuoshan() ? "（火山版）"
+                : (isYumme() ? "（抖音精选）" : (isHongguo() ? "（红果免费短剧）" : ""))))
+                + "，开始安装功能");
+
+        // 抖音主宿主：启动几秒后自动校验/刷新一次 VIP 令牌（后台签名令牌过期、旧版令牌、
+        // 或是换机恢复，不必等用户打开面板就能生效）。
+        if (PKG_DOUYIN.equals(param.getPackageName())) {
+            scheduleVipRefresh();
+        }
+
+        // ---------- 红果免费短剧：只装红果自己的功能，不碰抖音那套 IM/金币钩子 ----------
+        if (isHongguo()) {
+            reportAlive(param.getPackageName());
+            if (on(com.doudi.module.hook.Features.HG_AD)) {
+                install("红果去广告", () -> com.doudi.module.hook.HongguoAdBlock.install(
+                        this, param.getClassLoader()));
+            }
+            // 红果沉浸式播放：播放页只留画面（藏状态栏 + 淡出顶栏/底栏/右侧栏/底部信息）。
+            if (on(com.doudi.module.hook.Features.HG_IMM)) {
+                install("红果沉浸播放", () -> com.doudi.module.hook.HongguoImmersive.install(
+                        this, param.getClassLoader()));
+            }
+            // 红果会员：自动生效，不走功能开关（用户要求：勾选红果即自带会员，功能只留去广告）。
+            install("红果会员", () -> com.doudi.module.hook.HongguoVip.install(
+                    this, param.getClassLoader()));
+            if (on(com.doudi.module.hook.Features.ENTRY)) {
+                install("红果设置入口", () -> com.doudi.module.hook.HongguoSettingsEntry.install(
+                        this, param.getClassLoader()));
+            }
+            reportAlive(param.getPackageName());
+            return;
+        }
 
         // 会话大肥鱼维护中：把两个开关在地层上直接关掉，
         // 这样老安装（配置里还是「开」）也不会在后台继续接话。
@@ -217,11 +345,13 @@ public final class DouDiModule extends XposedModule {
             }
         }
 
-        // 返回键探针：只打日志，不改行为。
-        try {
-            installBackProbe(param.getClassLoader());
-        } catch (Throwable t) {
-            Log.w(TAG, "返回探针安装失败", t);
+        // 返回键探针：只打日志，不改行为。诊断用，只在抖音主宿主安装。
+        if (PKG_DOUYIN.equals(param.getPackageName())) {
+            try {
+                installBackProbe(param.getClassLoader());
+            } catch (Throwable t) {
+                Log.w(TAG, "返回探针安装失败", t);
+            }
         }
 
         // 授权探针：只记录状态，不拦任何功能。
@@ -240,15 +370,15 @@ public final class DouDiModule extends XposedModule {
         // 换机/新装设备上没有这个文件是常态，不能再按「全关」处理，否则连入口都不出现。
         com.doudi.module.util.Logs.add(com.doudi.module.hook.Features.report());
 
-        // IM 库结构探针（一次性，只读）：借宿主已解密的 SQLiteDatabase
-        // 把真实表名/列名 dump 出来，用来写「全量群识别」的查询。
-        // 只跑一次、只读，不改任何数据。
-        try {
-            // 不做进程判断：每个进程各挂一次，探针内部有 dumped 闸只在拿到库后跑一轮。
-            // 子进程没有 IM 库时会自然什么都不 dump，日志里按「库路径」一眼能分。
-            com.doudi.module.hook.ImSchemaProbe.install(this);
-        } catch (Throwable t) {
-            Log.w(TAG, "IM探针安装失败", t);
+        // IM 库结构探针（一次性，只读）：纯诊断，只在抖音主宿主安装。
+        // 它会 hook SQLiteDatabase 的 rawQuery/query/openDatabase 并 dump 表结构，
+        // 放在极速版 / 火山版等宿主里只会平白增加启动开销，对功能没有任何帮助。
+        if (PKG_DOUYIN.equals(param.getPackageName())) {
+            try {
+                com.doudi.module.hook.ImSchemaProbe.install(this);
+            } catch (Throwable t) {
+                Log.w(TAG, "IM探针安装失败", t);
+            }
         }
 
         // 消息落库监听：**无条件挂**，不受功能闸门影响。
@@ -292,6 +422,10 @@ public final class DouDiModule extends XposedModule {
         // 内部每个子功能都单独 try/catch，极速版缺的类会自动跳过。
         if (on(com.doudi.module.hook.Features.CHAT)) {
             install("聊天增强", () -> com.doudi.module.hook.ChatTweaks.install(this, param));
+            // 自动续火花：只读宿主会话库里的火花字段，再用宿主 IM 门面后台发一条；
+            // 不需要新 hook 点，所以放在聊天增强旁边单独装（内部自己轮询、受配置开关控制）。
+            install("自动续火花", () -> com.doudi.module.hook.AutoSpark.install(
+                    param.getClassLoader(), param.getApplicationInfo().sourceDir));
         }
 
         // ---------- 刷金币：两个宿主都装 ----------
@@ -487,6 +621,17 @@ public final class DouDiModule extends XposedModule {
         // （没有写死 Aweme/Comment 等正式版专有类），ShareSaveBypass 纯 View 层，
         // VideoSaver 纯反射 + 网络请求，三者换宿主都能跑，没理由不装。
         // 只放行这三项；内容过滤 / 语音转发仍留在下面（它们真的依赖正式版 IM 模型）。
+        // 抖音主题：纯视图层（按文案找底栏 + 换背景/文字色），不依赖宿主混淆类，
+        // 正式版 / 极速版 / 火山版都能装；红果走上面的独立分支不会到这儿。
+        if (on(com.doudi.module.hook.Features.THEME)) {
+            install("抖音主题", () -> com.doudi.module.hook.DouyinTheme.install());
+        }
+        // 虚拟定位（位置定位）：全按类名反射接管定位取值出口，不依赖正式版专有混淆类，
+        // 极速版 / 火山版也能装，所以放在 coreOnly 分流之前。
+        if (on(com.doudi.module.hook.Features.LOCATION)) {
+            install("虚拟定位", () -> com.doudi.module.hook.FakeLocation.install(
+                    this, param.getClassLoader()));
+        }
         if (coreOnly) {
             String tag = lite ? "极速版" : "火山版";
             if (on(com.doudi.module.hook.Features.NO_WM)) {
@@ -597,9 +742,9 @@ public final class DouDiModule extends XposedModule {
 
     /** 统一的安装包装：任何异常都只影响自己，绝不打断后面的功能。 */
     private void install(String label, Runnable body) {
-        try {
-            body.run();
-        } catch (Throwable t) {
+        // 包给自检引擎：记录耗时与异常，失败项可由「一键修复」原地重放。
+        Throwable t = com.doudi.module.diag.SelfCheck.runInstall(label, body);
+        if (t != null) {
             Log.e(TAG, label + "安装失败", t);
             // 必须写文件日志：Logs.error 只打 logcat，很容易被刷掉，
             // 之前就是因此一直看不出「安装其实失败了」。
@@ -659,6 +804,38 @@ public final class DouDiModule extends XposedModule {
             Log.i(TAG, "返回探针已安装");
         } catch (Throwable t) {
             Log.w(TAG, "返回探针安装失败", t);
+        }
+    }
+
+    /**
+     * 抖音主宿主启动后补一次 VIP 校验/刷新：既用于旧令牌换新签名令牌，
+     * 也用于换手机后不用打开面板就能恢复捐赠状态（后台按抖音号查）。
+     */
+    private static void scheduleVipRefresh() {
+        try {
+            final android.os.Handler h =
+                    new android.os.Handler(android.os.Looper.getMainLooper());
+            h.postDelayed(new Runnable() {
+                private int attempts = 0;
+
+                @Override
+                public void run() {
+                    try {
+                        android.content.Context c = Config.context();
+                        if (c == null) {
+                            if (attempts++ < 3) {
+                                h.postDelayed(this, 6000L);
+                            }
+                            return;
+                        }
+                        final android.content.Context host = c;
+                        com.doudi.module.vip.VipManager.syncByUid(host, () ->
+                                com.doudi.module.ui.PanelBuilder.syncVipToApp(host));
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }, 8000L);
+        } catch (Throwable ignored) {
         }
     }
 

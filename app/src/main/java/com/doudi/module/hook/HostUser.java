@@ -23,21 +23,36 @@ public final class HostUser {
     }
 
     private static volatile Info cached;
-    private static volatile boolean tried;
+    private static volatile long cachedAt;
+    /** 成功缓存的时间：账号切换后最多 20 秒自动刷新。 */
+    private static final long CACHE_TTL_MS = 20_000L;
+    /** 读失败（账号服务还没就绪）只冷却 3 秒，之后重试，绝不永久记住 null。 */
+    private static final long FAIL_COOLDOWN_MS = 3_000L;
 
     private HostUser() {
     }
 
     public static Info get(ClassLoader loader) {
-        if (!tried) {
-            synchronized (HostUser.class) {
-                if (!tried) {
-                    cached = read(loader);
-                    tried = true;
-                }
-            }
+        long now = System.currentTimeMillis();
+        Info cur = cached;
+        long at = cachedAt;
+        long ttl = cur != null ? CACHE_TTL_MS : FAIL_COOLDOWN_MS;
+        if (at > 0L && now - at < ttl) {
+            return cur;
         }
-        return cached;
+        synchronized (HostUser.class) {
+            now = System.currentTimeMillis();
+            cur = cached;
+            at = cachedAt;
+            ttl = cur != null ? CACHE_TTL_MS : FAIL_COOLDOWN_MS;
+            if (at > 0L && now - at < ttl) {
+                return cur;
+            }
+            cur = read(loader);
+            cached = cur;
+            cachedAt = System.currentTimeMillis();
+            return cur;
+        }
     }
 
     private static Info read(ClassLoader loader) {

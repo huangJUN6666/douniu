@@ -37,11 +37,56 @@ public final class ConfigProvider extends ContentProvider {
         return true;
     }
 
+    /** 允许调用本 provider 的宿主包名（正常情况下只有模块 App 自己；这里只是双保险）。 */
+    private static final String[] HOST_PACKAGES = {
+            "com.ss.android.ugc.aweme",
+            "com.ss.android.ugc.aweme.lite",
+            "com.ss.android.ugc.live",
+            "com.ss.android.yumme.video",
+            "com.phoenix.read",
+    };
+
+    /** 只读配置项：不允许通过 provider 改写（VIP 状态只能由后台核实流程写入）。 */
+    private static boolean isForbiddenKey(String key) {
+        if (key == null || key.isEmpty()) {
+            return true;
+        }
+        if (key.startsWith("vip_") || key.startsWith("module_alive")) {
+            return true;
+        }
+        return "ai_key".equals(key) || "ai_base".equals(key);
+    }
+
+    private boolean trustedCaller(Context context) {
+        try {
+            String caller = getCallingPackage();
+            if (caller == null || caller.equals(context.getPackageName())) {
+                return true;
+            }
+            for (String pkg : HOST_PACKAGES) {
+                if (pkg.equals(caller)) {
+                    return true;
+                }
+            }
+            android.util.Log.w("DouDi/Config", "拒绝来自 " + caller + " 的配置调用");
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
     @Override
     public Bundle call(String method, String key, Bundle extras) {
         Context context = getContext();
         if (context == null) {
             return null;
+        }
+        if (!trustedCaller(context)) {
+            return null;
+        }
+        if ("put".equals(method) && isForbiddenKey(key)) {
+            Bundle denied = new Bundle();
+            denied.putBoolean("ok", false);
+            return denied;
         }
         SharedPreferences prefs = context.getSharedPreferences(Config.PREFS, Context.MODE_PRIVATE);
         Bundle result = new Bundle();

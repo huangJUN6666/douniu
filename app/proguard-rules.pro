@@ -13,6 +13,12 @@
 
 # 四大组件 + 桌面 alias 的目标页：清单里按类名引用，且抖音设置入口按类名直接拉起。
 -keep class com.doudi.module.ui.ConfigActivity { *; }
+-keep class com.doudi.module.ui.VpnActivity { *; }
+-keep class com.doudi.module.ui.ScanActivity { *; }
+-keep class com.doudi.module.vpn.DouDiVpnService { *; }
+# hev-socks5-tunnel 的 JNI_OnLoad 按固定类名 hev/sockstun/TProxyService 注册 native 方法，
+# 包名/类名/方法签名一个都不能改，否则 System.loadLibrary 时 FindClass 失败、VPN 直接起不来。
+-keep class hev.sockstun.TProxyService { *; }
 -keep class com.doudi.module.ConfigProvider { *; }
 -keep class com.doudi.module.AliveReceiver { *; }
 
@@ -36,7 +42,9 @@
 -useuniqueclassmembernames
 
 # 不要打日志把类名/行号暴露出来。
--renamesourcefileattribute SourceFile
+# 2026-12-26 加固：反编译后的「compiled from」统一伪装成授权校验源文件名；
+# 类名本身已被字典混淆，这个属性只是再加一层误导（不影响行号与运行）。
+-renamesourcefileattribute LicenseGuard.java
 # 保留行号对排查崩溃有帮助；要彻底匿名就改成下面这行注释掉的写法。
 -keepattributes SourceFile,LineNumberTable
 
@@ -53,6 +61,10 @@
 # 被 -keep 钉住的入口/组件不受影响，框架照旧按字符串能找到。
 -classobfuscationdictionary proguard-dictionary.pro
 -obfuscationdictionary proguard-dictionary.pro
+
+# 授权校验核心：JNI 按「包名_类名_方法名」找实现，类名/方法名一个都不能被 R8 改掉。
+# 里面的 nativeVerifyToken / nativeSelfTest 必须原样保留，否则所有 VIP 验签都会失败。
+-keep class com.doudi.module.guard.LicenseGuard { *; }
 
 # 假 native 桥（LicenseGuard.verifyNative）的方法名保留：
 # 让 so 线索看起来真实。它没有任何实现，也没有任何调用点，纯装饰。

@@ -21,6 +21,10 @@ public final class VersionGate {
     public static final String PKG_AWEME = "com.ss.android.ugc.aweme";
     public static final String PKG_LITE = "com.ss.android.ugc.aweme.lite";
     public static final String PKG_HUOSHAN = "com.ss.android.ugc.live";
+    /** 抖音精选版 */
+    public static final String PKG_YUMME = "com.ss.android.yumme.video";
+    /** 红果免费短剧 */
+    public static final String PKG_HONGGUO = "com.phoenix.read";
 
     /** 41.x 的 versionCode 区间：[410000, 420000)。42.0 起不再自动放行。 */
     private static final long MAJOR_MIN = 410000L;
@@ -35,17 +39,32 @@ public final class VersionGate {
     /** 火山版：实测 41.4.0 (410400)、41.4.1 补丁版 (410401)。 */
     private static final long[] HUOSHAN = {410400L, 410401L};
 
+    /** 抖音精选版：实测 41.7.0 (410701)，同属 41.x 混淆映射。 */
+    private static final long[] YUMME = {410701L};
+
+    /** 红果免费短剧：实测 7.0.7.32 (70732)、7.5.1.32 (75132)。 */
+    private static final long[] HONGGUO = {70732L, 75132L};
+
+    /** 红果 7.x 的 versionCode 区间：[70000, 80000)。 */
+    private static final long HG_MIN = 70000L;
+    private static final long HG_MAX = 80000L;
+
     private VersionGate() {
     }
 
     public static boolean isTarget(String pkg) {
-        return PKG_AWEME.equals(pkg) || PKG_LITE.equals(pkg) || PKG_HUOSHAN.equals(pkg);
+        return PKG_AWEME.equals(pkg) || PKG_LITE.equals(pkg) || PKG_HUOSHAN.equals(pkg)
+                || PKG_YUMME.equals(pkg) || PKG_HONGGUO.equals(pkg);
     }
 
     /** 这个版本的宿主能不能注入。 */
     public static boolean allowed(String pkg, long versionCode) {
         if (probed(pkg, versionCode)) {
             return true;
+        }
+        if (PKG_HONGGUO.equals(pkg)) {
+            // 红果 7.x 内部是同一套代码，小版本补丁不卡死；8.x 起重新确认。
+            return versionCode >= HG_MIN && versionCode < HG_MAX;
         }
         // 同主版本宽容放行：41.5.0 与 41.5.1 的混淆映射一致，没必要为了一个补丁号把模块关死。
         return versionCode >= MAJOR_MIN && versionCode < MAJOR_MAX;
@@ -70,7 +89,7 @@ public final class VersionGate {
             }
             sb.append(item);
         }
-        sb.append("（及 41.x 其它小版本）");
+        sb.append(PKG_HONGGUO.equals(pkg) ? "（及 7.x 其它小版本）" : "（及 41.x 其它小版本）");
         return sb.toString();
     }
 
@@ -80,6 +99,12 @@ public final class VersionGate {
         }
         if (PKG_HUOSHAN.equals(pkg)) {
             return HUOSHAN;
+        }
+        if (PKG_YUMME.equals(pkg)) {
+            return YUMME;
+        }
+        if (PKG_HONGGUO.equals(pkg)) {
+            return HONGGUO;
         }
         return AWEME;
     }

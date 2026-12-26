@@ -14,17 +14,17 @@ import io.github.libxposed.api.XposedModule;
 /**
  * 配置读写。
  *
- * 之前的做法是「宿主进程通过 ContentResolver 调模块 App 的 ContentProvider」，
- * 实测在抖音里会抛 IllegalArgumentException: Unknown authority —— 跨应用可见性把 provider 挡了，
- * 结果读写都静默失败，面板永远显示旧值，hook 也读不到开关。
+ * <p>配置落在**独立 JSON 文件**里，见 {@code util/DurablePrefs}（默认
+ * {@code /sdcard/Android/media/<宿主包名>/doudi_config.json}）。
+ * 面板（宿主进程内）和各个 hook 读写的是同一个文件，改完立刻生效，不需要重启。
  *
- * 现在改成：配置直接落在**抖音自己的沙盒**里（getSharedPreferences）。
- * 面板和 hook 都在同一个抖音进程内，读写是同一个 SharedPreferences 实例，
- * 改完立刻生效，不需要任何跨进程通道，也不需要重启。
- * 模块 App 的页面只作为说明页，不再参与配置。
+ * <p><b>为什么不放宿主自己的 SharedPreferences</b>：抖音是多进程应用，每个进程各自
+ * 缓存一份 {@code shared_prefs/doudi_config.xml}；任何一个进程 {@code apply()}
+ * 都会把它那份旧快照整份写回，别的进程刚写的键当场消失 —— 重启后就是「设置全恢复默认」。
+ * 会话白名单（{@code doudi_sessions.json}）早已因此改成独立文件，主配置 1.53 跟进。
  *
- * <p><b>补充</b>：真正的配置文件是 {@code /data/local/tmp/douniu.conf}，由守护脚本写入；
- * 这里只是把它镜像进 prefs 方便 UI 读，直接改 prefs 不会生效，重启会被覆盖。
+ * <p>宿主 prefs（{@code doudi_config.xml}）现在只当两件事用：首次启用的迁移数据源，
+ * 以及外部目录不可用时的兜底。
  */
 public final class Config {
 
@@ -60,6 +60,15 @@ public final class Config {
     public static final String KEY_SAVE_NO_WATERMARK = "save_no_watermark";
     public static final String KEY_DICE = "dice_value";
 
+    /** 自动续火花总开关：开启后，每天给有火花但今天还没互动的会话自动发一条。 */
+    public static final String KEY_SPARK_ENABLED = "spark_enabled";
+    /** 续火花文案（每条会话每天最多发一条）。 */
+    public static final String KEY_SPARK_TEXT = "spark_text";
+    /** 群聊火花是否也自动续（默认关，避免在群里自动发言）。 */
+    public static final String KEY_SPARK_GROUP = "spark_group";
+    /** 续火花发送记录：{日期}|{会话ID},{会话ID}，防止同一天重复发送。 */
+    public static final String KEY_SPARK_SENT = "spark_sent";
+
     /** 面板深色模式。 */
     public static final String KEY_DARK = "ui_dark";
 
@@ -79,6 +88,58 @@ public final class Config {
     public static final String KEY_THEME_BG = "theme_bg";
     /** 背景图不透明度 0-100（0 等于关掉图，100 最清晰） */
     public static final String KEY_THEME_BG_ALPHA = "theme_bg_alpha";
+
+    /* ---------------------------------------------------------- 抖音主题（宿主界面） */
+
+    /** 抖音主题总开关：关掉后宿主界面恢复原样。默认关，用户在面板里自己打开。 */
+    public static final String KEY_DY_THEME_ON = "dy_theme_on";
+    /** 抖音主题配色预设 id（与面板主题同一套 Theme.PRESETS，默认 douyin）。 */
+    public static final String KEY_DY_THEME_PRESET = "dy_theme_preset";
+    /** 抖音主题强调色（ARGB），默认抖音红 #FE2C55。 */
+    public static final String KEY_DY_THEME_ACCENT = "dy_theme_accent";
+    /** 底栏换肤：圆角主题底 + 选中项图标/文字用强调色。默认开。 */
+    public static final String KEY_DY_THEME_BAR = "dy_theme_bar";
+    /** 底栏毛玻璃：半透明底，隐约透出画面（无实时模糊）。默认开。 */
+    public static final String KEY_DY_THEME_GLASS = "dy_theme_glass";
+    /** 界面强调色：首页顶部标签等品牌红文字替换成强调色。默认开。 */
+    public static final String KEY_DY_THEME_TINT = "dy_theme_tint";
+    /** 主题包样式：classic 经典 / liquid 液态玻璃 / bubble 气泡主题。默认 classic。 */
+    public static final String KEY_DY_THEME_STYLE = "dy_theme_style";
+
+    /* ---------------------------------------------------------- 虚拟定位（位置 / 坐标） */
+
+    /**
+     * 虚拟定位总开关：开启后把宿主读到的经纬度与所在城市替换成面板里选的地址。
+     *
+     * <p>和「IP 属地定位」不是一回事：这个改的是定位模块（GPS / 高德 / BDLocation）吐出来的
+     * 位置坐标与城市，属于位置定位；IP 属地改的是 VPN 出口 IP，属于网络出口定位。
+     */
+    public static final String KEY_FAKE_LOC_ON = "fake_loc_on";
+    /** 目标纬度（GCJ-02，十进制度，字符串存避免 double 精度/格式问题）。 */
+    public static final String KEY_FAKE_LOC_LAT = "fake_loc_lat";
+    /** 目标经度（GCJ-02）。 */
+    public static final String KEY_FAKE_LOC_LNG = "fake_loc_lng";
+    public static final String KEY_FAKE_LOC_PROVINCE = "fake_loc_province";
+    public static final String KEY_FAKE_LOC_CITY = "fake_loc_city";
+    public static final String KEY_FAKE_LOC_DISTRICT = "fake_loc_district";
+    /** 选中的地点名（用于面板展示，如「东城区」「杭州市」）。 */
+    public static final String KEY_FAKE_LOC_NAME = "fake_loc_name";
+
+    /** 默认坐标：北京市（天安门附近，GCJ-02）。 */
+    public static final String DEFAULT_FAKE_LOC_LAT = "39.904200";
+    public static final String DEFAULT_FAKE_LOC_LNG = "116.407400";
+    public static final String DEFAULT_FAKE_LOC_NAME = "北京市";
+    public static final String DEFAULT_FAKE_LOC_PROVINCE = "北京市";
+    public static final String DEFAULT_FAKE_LOC_CITY = "北京市";
+
+    /**
+     * 固定清晰度：auto 不锁定 / 360p / 480p / 540p / 720p / 1080p / 2k / 4k / origin。
+     * 在视频模型层把目标档位排到候选首位，预加载和起播读的是同一份列表。
+     */
+    public static final String KEY_VIDEO_QUALITY = "video_quality";
+
+    /** 平板/大屏适配：面板与弹窗限宽居中。默认开，只在平板/大屏设备上生效。 */
+    public static final String KEY_PAD_ADAPT = "pad_adapt";
 
     /**
      * 临时接口预设（SCNet Token Plan，OpenAI 兼容）。
@@ -312,6 +373,20 @@ public final class Config {
         return bool(KEY_BALANCE_MUTE, false);
     }
 
+    /** 红果去广告开关（红果宿主自己的配置键，默认开）。 */
+    public static final String KEY_HG_ADBLOCK = "hg_adblock";
+
+    public static boolean hgAdBlock() {
+        return bool(KEY_HG_ADBLOCK, true);
+    }
+
+    /** 红果沉浸式播放开关（默认关，和抖音的 immersive 互不影响）。 */
+    public static final String KEY_HG_IMMERSIVE = "hg_immersive";
+
+    public static boolean hgImmersive() {
+        return bool(KEY_HG_IMMERSIVE, false);
+    }
+
     /**
      * 资产伪装：明细分项（分）。
      *
@@ -351,6 +426,18 @@ public final class Config {
                 + Math.max(0, assetRedPacket());
     }
 
+    /**
+     * 真正的配置存储：独立 JSON 文件（见 {@code util/DurablePrefs}）。
+     *
+     * <p>为什么不再用宿主沙盒的 {@code doudi_config.xml}：抖音是多进程应用，
+     * 每个进程各持一份那份 xml 的内存副本，任何一个进程 {@code apply()} 一次，
+     * 就会用它那份旧快照整份覆盖文件 —— 面板刚拨的开关在这一次覆盖里消失，
+     * 重启后读回来就是默认值。会话白名单当初因为同一个原因改成了独立文件，
+     * 主配置这一版跟上。
+     */
+    private static volatile com.doudi.module.util.DurablePrefs filePrefs;
+
+    /** 旧方案用的宿主 prefs，现在只当「首次迁移的数据源」和文件不可用时的兜底。 */
     private static volatile SharedPreferences hostPrefs;
     private static volatile SharedPreferences legacyPrefs;
     private static volatile Context hostContext;
@@ -372,7 +459,7 @@ public final class Config {
         if (hostContext == null) {
             scheduleContextRetry();
         }
-        Log.i(DouDiModule.TAG, "配置已连接, 存储=" + (hostPrefs != null ? "宿主沙盒" : "待初始化")
+        Log.i(DouDiModule.TAG, "配置已连接, 存储=" + (filePrefs != null ? "文件" : "待初始化")
                 + " auto_grab=" + autoGrab());
     }
 
@@ -399,7 +486,8 @@ public final class Config {
                 } catch (Throwable ignored) {
                 }
                 Log.i(DouDiModule.TAG, "配置延迟初始化完成 存储="
-                        + (p != null && p == hostPrefs ? "宿主沙盒" : "只读缓存")
+                        + (p instanceof com.doudi.module.util.DurablePrefs
+                        ? ((com.doudi.module.util.DurablePrefs) p).path() : "只读缓存")
                         + " auto_grab=" + autoGrab());
                 return;
             }
@@ -407,30 +495,99 @@ public final class Config {
         }, "doudi-config-init").start();
     }
 
-    /** 配置存储：优先宿主沙盒，拿不到才退回框架给的只读缓存。 */
+    /** 配置存储：优先独立 JSON 文件；文件拿不到才退回宿主 prefs，最后是框架给的只读缓存。 */
     public static SharedPreferences prefs() {
-        SharedPreferences p = hostPrefs;
-        if (p != null) {
-            return p;
+        com.doudi.module.util.DurablePrefs ready = filePrefs;
+        if (ready != null) {
+            return ready;
         }
         Context context = context();
         if (context == null) {
-            return legacyPrefs;
+            // Application 还没创建。这时**必须**还返回点东西：几百处 hook 直接读开关，
+            // 返回 null 只会让它们静默走默认值。contextRetry 就绪后会换成文件存储。
+            return hostPrefs != null ? hostPrefs : legacyPrefs;
         }
         synchronized (Config.class) {
-            if (hostPrefs != null) {
-                return hostPrefs;
+            if (filePrefs != null) {
+                return filePrefs;
             }
             try {
-                p = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-                hostPrefs = p;
-                seedFromLegacy(p);
+                com.doudi.module.util.DurablePrefs created =
+                        com.doudi.module.util.DurablePrefs.open(context, PREFS);
+                seedFirstRun(context, created);
+                filePrefs = created;
+                Log.i(DouDiModule.TAG, "配置存储=文件 " + created.path());
+                return created;
             } catch (Throwable t) {
-                Log.e(DouDiModule.TAG, "宿主配置不可用", t);
+                Log.e(DouDiModule.TAG, "配置文件存储不可用，退回宿主 prefs", t);
+            }
+            try {
+                SharedPreferences p = hostPrefs;
+                if (p == null) {
+                    p = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+                    hostPrefs = p;
+                    seedFromLegacy(p);
+                }
+                return p;
+            } catch (Throwable t) {
+                Log.e(DouDiModule.TAG, "宿主配置也不可用", t);
                 return legacyPrefs;
             }
         }
-        return hostPrefs;
+    }
+
+    /**
+     * 首次启用（配置文件还不存在）时把旧数据搬过来，避免升级后全变默认值。
+     *
+     * <p>优先级：宿主 prefs（1.52 及以前写在 {@code doudi_config.xml} 里的）
+     * 高于框架只读缓存里的更老开关。文件一旦存在就一步都不动 ——
+     * 用户后来改的值永远以文件为准。
+     */
+    private static void seedFirstRun(Context context, com.doudi.module.util.DurablePrefs target) {
+        if (seeded) {
+            return;
+        }
+        seeded = true;
+        try {
+            if (target.exists()) {
+                return;
+            }
+            java.util.LinkedHashMap<String, Object> merged = new java.util.LinkedHashMap<>();
+            SharedPreferences old = hostPrefs;
+            if (old == null) {
+                try {
+                    old = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+                    hostPrefs = old;
+                } catch (Throwable ignored) {
+                }
+            }
+            if (old != null) {
+                try {
+                    for (Map.Entry<String, ?> entry : old.getAll().entrySet()) {
+                        if (entry.getValue() != null) {
+                            merged.put(entry.getKey(), entry.getValue());
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            if (legacyPrefs != null) {
+                try {
+                    for (Map.Entry<String, ?> entry : legacyPrefs.getAll().entrySet()) {
+                        if (entry.getValue() != null && !merged.containsKey(entry.getKey())) {
+                            merged.put(entry.getKey(), entry.getValue());
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            if (!merged.isEmpty()) {
+                target.seed(merged);
+                Log.i(DouDiModule.TAG, "配置已迁移到文件 " + merged.size() + " 项");
+            }
+        } catch (Throwable t) {
+            Log.w(DouDiModule.TAG, "配置迁移失败 " + t);
+        }
     }
 
     /** 首次启用时把旧版写在模块 App 里的开关迁过来，避免升级后要重新点一遍。 */
@@ -2118,6 +2275,32 @@ public final class Config {
         return dice < 0 || dice > 6 ? 0 : dice;
     }
 
+    /** 自动续火花开关。 */
+    public static boolean sparkEnabled() {
+        return bool(KEY_SPARK_ENABLED, false);
+    }
+
+    /** 续火花文案；留空时使用默认的一句。 */
+    public static String sparkText() {
+        String value = text(KEY_SPARK_TEXT, "");
+        value = value == null ? "" : value.trim();
+        return value.isEmpty() ? "续火花" : value;
+    }
+
+    /** 群聊里的群火花是否也自动续（默认开：不少账号的火花本来就在群聊里）。 */
+    public static boolean sparkIncludeGroups() {
+        return bool(KEY_SPARK_GROUP, true);
+    }
+
+    /** 续火花今日已发送记录（原始字符串，调用方按日期解析）。 */
+    public static String sparkSent() {
+        return text(KEY_SPARK_SENT, "");
+    }
+
+    public static void putSparkSent(String value) {
+        putStringFor(KEY_SPARK_SENT, value == null ? "" : value);
+    }
+
     // ---------------- 内容过滤统计 ----------------
 
     /**
@@ -2215,6 +2398,11 @@ public final class Config {
                 return def;
             }
         }
+    }
+
+    /** 供面板 / VIP 这类需要读毫秒时间戳的调用方使用。 */
+    public static long longValue(String key, long def) {
+        return lng(key, def);
     }
 
     /** 固定余额（分），-1 表示不覆盖真实余额。 */

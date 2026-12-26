@@ -28,10 +28,10 @@ android {
 
     defaultConfig {
         applicationId = "com.doudi.module"
-        minSdk = 28
+        minSdk = 26
         targetSdk = 35
-        versionCode = 309
-        versionName = if (hostOnly) "1.51-host" else "1.51"
+        versionCode = 404
+        versionName = if (hostOnly) "2.16-host" else "2.16"
 
         // 面板首页「构建时间」用：编译这一刻的时间戳，写死进 BuildConfig。
         buildConfigField("String", "BUILD_TIME", "\"$buildTime\"")
@@ -53,6 +53,16 @@ android {
             storePassword = "douniu2026"
             keyAlias = "douniu"
             keyPassword = "douniu2026"
+            // 三种签名一起出，缺一不可：
+            //   v1（JAR）：Android 6 及更早的系统、以及大量国产 ROM 自带的安装器
+            //             / 文件管理器解析 APK 时只认这一套。只带 v2 的包在它们那里
+            //             会报「解析软件包时出现问题。packageInfo is null」，装都装不上。
+            //   v2：Android 7~13 的校验主路径。
+            //   v3：Android 9+ 的密钥轮换支持，缺了不影响安装，但留着更规范。
+            // AGP 在 minSdk >= 24 时默认**关掉 v1**，所以必须在这里显式打开。
+            enableV1Signing = true
+            enableV2Signing = true
+            enableV3Signing = true
         }
     }
 
@@ -97,6 +107,17 @@ android {
 dependencies {
     // 框架 API 只在编译期可见，运行期由框架注入。
     compileOnly("io.github.libxposed:api:102.0.0")
+    // 框架服务（XposedService）：模块 App 用它读作用域勾选列表、写远程 prefs。
+    // 要打进 APK（模块 App 进程里没有框架的类），所以是 implementation。
+    // 用本地 jar 而不是 maven 的 aar：aar 要求 compileSdk 37，本机只有 35；
+    // jar 是 service:102.0.0 + interface:102.0.0 两个 aar 里的 classes.jar 合并来的，
+    // Provider 声明已手动写进 AndroidManifest.xml。
+    implementation(files("libs/libxposed-service-102.0.0.jar"))
     // 运行时在抖音的 dex 里按字符串特征定位混淆后的类。
     implementation("org.luckypray:dexkit:2.3.0")
+    // 二维码解码（添加节点 → 二维码 导入订阅用）
+    implementation(files("libs/zxing-core-3.5.3.jar"))
+    // 仅 debug 包：面板预览页要脱离宿主单独渲染 PanelBuilder，模块 App 进程里
+    // 没有框架注入的 xposed API 类，补一份本地 api/classes.jar 才能跑起来；release 不打进去。
+    debugImplementation(files(rootProject.file("libs/api/classes.jar")))
 }

@@ -59,4 +59,9 @@ public final class MessageClass {
     public static String describe(Class<?> clazz) {
         return clazz == null ? "null" : clazz.getName();
     }
+
+    /** 候选类名副本（自检锚点探测用，避免外部改到内部数组）。 */
+    public static String[] candidates() {
+        return CANDIDATES.clone();
+    }
 }

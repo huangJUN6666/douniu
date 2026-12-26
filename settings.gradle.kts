@@ -15,3 +15,4 @@ dependencyResolutionManagement {
 
 rootProject.name = "DouDi"
 include(":app")
+include(":audit")

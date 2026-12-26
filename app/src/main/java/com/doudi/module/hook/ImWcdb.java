@@ -730,6 +730,241 @@ public final class ImWcdb {
         }
     }
 
+    // ---------------- 火花（自动续火花用） ----------------
+
+    /**
+     * 一个会话当前的火花信息，全部从 {@code conversation_core.ext} 里读出来。
+     *
+     * <p>抖音把火花状态写在这个会话的扩展字段里（真机抓到的结构）：
+     * <pre>
+     *   "a:consecutive_level": "normal"        // 火花颜色/等级
+     *   "a:consecutive_chat_data": "{...}"     // 字符串里再套一层 JSON
+     *     expire_time    火花彻底熄灭的时间（秒）
+     *     flame_infos[]  按天排好的时间片：{days,start,end,level,state}
+     *       state=1 当天已互动（level=normal|normal）
+     *       state=2 当天还没互动（level=gray|normal，到点不互动就变灰）
+     *       state=3 已断、处于待重燃期（level=to_recover|normal）
+     * </pre>
+     * 续火花只需要判断「今天这个时间片是不是 state=1」：不是就该发一条。
+     */
+    public static final class Spark {
+        public final String cid;
+        public final String name;
+        public final boolean group;
+        /** 当前火花天数 */
+        public final int days;
+        /** 今日时段状态：1 今日已互动 / 2 今日未互动 / 3 待重燃 / 0 无今日时段 */
+        public final int todayState;
+        /** 火花彻底熄灭的时间（秒） */
+        public final long expireAt;
+        /** 今日时段起止（秒） */
+        public final long todayStart;
+        public final long todayEnd;
+        /** 火花等级（normal / blue / purple …） */
+        public final String level;
+        /** 今日时段的原始 level（如 normal|normal、gray|normal） */
+        public final String todayLevel;
+
+        Spark(String cid, String name, boolean group, int days, int todayState,
+              long expireAt, long todayStart, long todayEnd, String level, String todayLevel) {
+            this.cid = cid;
+            this.name = name;
+            this.group = group;
+            this.days = days;
+            this.todayState = todayState;
+            this.expireAt = expireAt;
+            this.todayStart = todayStart;
+            this.todayEnd = todayEnd;
+            this.level = level;
+            this.todayLevel = todayLevel;
+        }
+
+        /** 今天已经互动过（不用再发）。 */
+        public boolean doneToday() {
+            return todayState == 1;
+        }
+
+        @Override
+        public String toString() {
+            return name + (group ? "[群]" : "") + " " + days + "天"
+                    + " state=" + todayState + " level=" + todayLevel;
+        }
+    }
+
+    /**
+     * 读出所有带火花记录的会话。
+     *
+     * <p>只在 ext 里带 {@code consecutive_chat_data} 的会话才查，不扫全表；
+     * 数据库连接还没就绪时返回空列表（调用方决定要不要等，见 {@link #awaitDb}）。
+     */
+    public static List<Spark> sparks() {
+        List<Spark> out = new ArrayList<>();
+        Object db = sDb;
+        if (db == null) {
+            return out;
+        }
+        long nowSec = System.currentTimeMillis() / 1000L;
+        Cursor c = null;
+        try {
+            c = rawQuery(db, "select conversation_id,name,ext from conversation_core"
+                    + " where ext is not null and ext like '%consecutive_chat_data%'");
+            while (c != null && c.moveToNext()) {
+                String id = c.getString(0);
+                if (id == null || id.isEmpty()) {
+                    continue;
+                }
+                Spark s = parseSpark(id, c.getString(1), c.getString(2), nowSec);
+                if (s != null) {
+                    out.add(s);
+                }
+            }
+        } catch (Throwable t) {
+            Logs.add("WCDB：读火花会话失败 " + rootCause(t));
+        } finally {
+            close(c);
+        }
+        return out;
+    }
+
+    private static Spark parseSpark(String cid, String name, String ext, long nowSec) {
+        if (ext == null || ext.length() < 16) {
+            return null;
+        }
+        try {
+            org.json.JSONObject o = new org.json.JSONObject(ext);
+            Object cdRaw = o.opt("a:consecutive_chat_data");
+            org.json.JSONObject cd = null;
+            if (cdRaw instanceof org.json.JSONObject) {
+                cd = (org.json.JSONObject) cdRaw;
+            } else if (cdRaw instanceof String && ((String) cdRaw).startsWith("{")) {
+                cd = new org.json.JSONObject((String) cdRaw);
+            }
+            if (cd == null) {
+                return null;
+            }
+            long expire = cd.optLong("expire_time", 0L);
+            org.json.JSONArray infos = cd.optJSONArray("flame_infos");
+            if (infos == null || infos.length() == 0) {
+                return null;
+            }
+            int days = 0;
+            int todayState = 0;
+            long todayStart = 0L;
+            long todayEnd = 0L;
+            String todayLevel = "";
+            boolean found = false;
+            for (int i = 0; i < infos.length(); i++) {
+                org.json.JSONObject fi = infos.optJSONObject(i);
+                if (fi == null) {
+                    continue;
+                }
+                int d = fi.optInt("days", 0);
+                if (d > days) {
+                    days = d;
+                }
+                long start = fi.optLong("start", 0L);
+                long end = fi.optLong("end", 0L);
+                if (start <= nowSec && nowSec < end) {
+                    todayStart = start;
+                    todayEnd = end;
+                    todayState = fi.optInt("state", 0);
+                    todayLevel = fi.optString("level", "");
+                    found = true;
+                }
+            }
+            if (!found) {
+                // 今天的时间片还没下发（或已过期）：还在有效期内就当作「今天还没互动」，
+                // 过期了保留 0，由调用方按 expireAt 过滤。
+                if (expire <= nowSec) {
+                    return null;
+                }
+                todayState = 2;
+            }
+            String level = o.optString("a:consecutive_level", "");
+            boolean group = isGroupExt(o);
+            String display = name == null ? "" : name.trim();
+            if (display.isEmpty()) {
+                display = "会话" + (cid.length() > 4 ? cid.substring(cid.length() - 4) : cid);
+            }
+            return new Spark(cid, display, group, days, todayState,
+                    expire, todayStart, todayEnd, level, todayLevel);
+        } catch (Throwable ignored) {
+            // ext 结构变了的会话直接跳过，不影响其它会话
+            return null;
+        }
+    }
+
+    /** 群聊判断：群会话的 ext 里带 a:s_group_* / a:group_* 这些群配置键。 */
+    private static boolean isGroupExt(org.json.JSONObject o) {
+        java.util.Iterator<String> it = o.keys();
+        while (it.hasNext()) {
+            String k = it.next();
+            if (k != null && (k.startsWith("a:s_group") || k.startsWith("a:group_"))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 只读诊断：扫一遍全部会话的 ext，看看「火花相关字段」都叫什么名字、
+     * 有多少会话带；用于确认私聊火花和群火花是不是存在同一个字段里。
+     */
+    public static String sparkKeySummary() {
+        Object db = sDb;
+        if (db == null) {
+            return "库未就绪";
+        }
+        int total = 0;
+        int withConsecutive = 0;
+        int privateWithConsecutive = 0;
+        Map<String, Integer> keyHits = new LinkedHashMap<>();
+        Cursor c = null;
+        try {
+            c = rawQuery(db, "select ext from conversation_core where ext is not null");
+            while (c != null && c.moveToNext()) {
+                String ext = c.getString(0);
+                if (ext == null || ext.length() < 8) {
+                    continue;
+                }
+                total++;
+                try {
+                    org.json.JSONObject o = new org.json.JSONObject(ext);
+                    java.util.Iterator<String> it = o.keys();
+                    boolean cons = false;
+                    while (it.hasNext()) {
+                        String k = it.next();
+                        if (k == null) {
+                            continue;
+                        }
+                        String lk = k.toLowerCase(Locale.ROOT);
+                        if (lk.contains("consec") || lk.contains("spark")
+                                || lk.contains("flame") || lk.contains("fire")
+                                || lk.contains("streak")) {
+                            keyHits.put(k, keyHits.containsKey(k) ? keyHits.get(k) + 1 : 1);
+                        }
+                        if (k.contains("consecutive_chat_data")) {
+                            cons = true;
+                        }
+                    }
+                    if (cons) {
+                        withConsecutive++;
+                        if (!isGroupExt(o)) {
+                            privateWithConsecutive++;
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        } catch (Throwable t) {
+            return "扫描失败 " + rootCause(t);
+        } finally {
+            close(c);
+        }
+        return "总会话 " + total + "，带 consecutive_chat_data " + withConsecutive
+                + "（其中私聊 " + privateWithConsecutive + "），相关键=" + keyHits;
+    }
+
     private static void probeOnce(Object db) {
         // 1) conversation_kv：每个会话的自定义键值
         Map<String, String> kvCols = columns(db, "conversation_kv");

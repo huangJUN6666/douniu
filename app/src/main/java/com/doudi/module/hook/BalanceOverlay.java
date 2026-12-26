@@ -138,6 +138,14 @@ public final class BalanceOverlay {
     /** 首屏遮罩：没有任何可用锚点时先把内容区挡住，等定位完成再淡出。 */
     private static volatile ShieldView shield;
 
+    /** 缓存底色对应的系统明暗模式：true = 深色。切换深浅色后底色不能沿用。 */
+    private static volatile boolean cachedNight = false;
+
+    /** 底色重采的并发锁与时间戳（PixelCopy 可能不回调，带超时解锁）。 */
+    private static final AtomicBoolean RESAMPLING = new AtomicBoolean(false);
+    private static volatile long resamplingAt;
+    private static volatile long lastResampleAt;
+
     private static final AtomicBoolean SAID = new AtomicBoolean(false);
 
     private BalanceOverlay() {
@@ -162,16 +170,29 @@ public final class BalanceOverlay {
         // 同一页反复 attach（onResume 后会连打七次）时不要重开一轮定位，
         // 否则并发截图既浪费又容易把锚点挪错。
         if (targetScroll != null && located && sameActivity) {
+            // 但底色要按当前画面重采一次：系统切换深浅色后页面底色会变，
+            // 一直沿用旧颜色就会在深色卡片上留下一块亮蓝色块。
+            scheduleResample();
             invalidateScroll();
             return;
         }
 
         // 有缓存锚点就立刻用上：Lynx 首帧已经在画真实数字，等截图定位必然露几帧。
+        boolean night = isNight(activity);
         if (anchor == null && cachedAnchor != null && sameScreen(activity)) {
             anchor = new Rect(cachedAnchor);
-            anchorBg = cachedBg;
-            anchorBgTop = cachedBgTop;
-            anchorBgBottom = cachedBgBottom;
+            if (cachedNight == night) {
+                anchorBg = cachedBg;
+                anchorBgTop = cachedBgTop;
+                anchorBgBottom = cachedBgBottom;
+            } else {
+                // 明暗模式切换过：锚点位置能沿用，但底色不能沿用，
+                // 先用当前模式的卡片默认色顶一下，紧接着重采真实底色。
+                int fallback = defaultCardColor(night);
+                anchorBg = fallback;
+                anchorBgTop = fallback;
+                anchorBgBottom = fallback;
+            }
             located = true;
         }
         // 没有任何锚点可用时，先把整页遮住，别让真实数字先露出来再被改掉。
@@ -199,6 +220,7 @@ public final class BalanceOverlay {
                     + " lynx=" + lynx.getWidth() + "x" + lynx.getHeight());
             Logs.add("余额覆盖层：挂在 " + simple(scroll.getClass().getName()));
             startTicker();
+            scheduleResample();
             return;
         }
 
@@ -207,6 +229,29 @@ public final class BalanceOverlay {
         attachFallback(activity);
         Logs.add("余额覆盖层：未找到滚动容器，使用整页画布");
         startTicker();
+        scheduleResample();
+    }
+
+    /** 系统是否处于深色模式。 */
+    private static boolean isNight(Activity activity) {
+        try {
+            if (activity == null) {
+                return false;
+            }
+            int mode = activity.getResources().getConfiguration().uiMode
+                    & android.content.res.Configuration.UI_MODE_NIGHT_MASK;
+            return mode == android.content.res.Configuration.UI_MODE_NIGHT_YES;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /**
+     * 卡片底色的保守默认值（仅在还没来得及重采时顶一帧用）。
+     * 浅色模式实测 #4478FD；深色模式实测 #2A60EB，写死浅色那个会在深色卡片上留下一块亮蓝。
+     */
+    private static int defaultCardColor(boolean night) {
+        return night ? 0xFF2A60EB : 0xFF4478FD;
     }
 
     /** 缓存锚点只在同一块屏幕尺寸上复用，换分辨率就得重新定位。 */
@@ -252,9 +297,17 @@ public final class BalanceOverlay {
         SAID.set(false);
         // 重画时优先复用旧锚点，不要先清空 —— 清了就有一帧真实值。
         anchor = cachedAnchor != null ? new Rect(cachedAnchor) : null;
-        anchorBg = cachedBg;
-        anchorBgTop = cachedBgTop;
-        anchorBgBottom = cachedBgBottom;
+        boolean night = isNight(hostActivity);
+        if (cachedNight == night) {
+            anchorBg = cachedBg;
+            anchorBgTop = cachedBgTop;
+            anchorBgBottom = cachedBgBottom;
+        } else {
+            int fallback = defaultCardColor(night);
+            anchorBg = fallback;
+            anchorBgTop = fallback;
+            anchorBgBottom = fallback;
+        }
         located = anchor != null;
         invalidateScroll();
         FallbackView view = fallback;
@@ -262,6 +315,7 @@ public final class BalanceOverlay {
             view.invalidate();
         }
         startTicker();
+        scheduleResample();
     }
 
     /**
@@ -413,6 +467,8 @@ public final class BalanceOverlay {
                                                 cachedBg = anchorBg;
                                                 cachedBgTop = anchorBgTop;
                                                 cachedBgBottom = anchorBgBottom;
+                                                cachedNight = isNight(activity);
+                                                scheduleResample();
                                                 try {
                                                     android.util.DisplayMetrics dm =
                                                             activity.getResources().getDisplayMetrics();
@@ -494,7 +550,9 @@ public final class BalanceOverlay {
                 int c = bitmap.getPixel(x, y);
                 int r = (c >> 16) & 0xFF;
                 int b = c & 0xFF;
-                if (b > 150 && b - r > 60) {
+                // 浅色卡片 #4478FD 和深色卡片 #2A60EB 都是蓝主导，但深色的亮度低得多；
+                // 阈值放宽到 b>110 才能同时认出来，否则深色模式会定位失败退回亮蓝兜底。
+                if (b > 110 && b - r > 40) {
                     blue++;
                 }
             }
@@ -517,7 +575,7 @@ public final class BalanceOverlay {
         // 涂改区就会变成一块白 —— 众数不受个别文字干扰。
         try {
             java.util.HashMap<Integer, Integer> hist = new java.util.HashMap<>();
-            int best = anchorBg;
+            int best = defaultCardColor(isNight(hostActivity));
             int bestCount = 0;
             for (int y = cardTop + 8; y < cardBottom - 8; y += 12) {
                 for (int x = 8; x < limitX; x += 12) {
@@ -601,6 +659,201 @@ public final class BalanceOverlay {
         Logs.add("余额扫描：卡片 " + cardTop + "-" + cardBottom
                 + "（高 " + (cardBottom - cardTop) + "），最大白块高 " + bestHeight);
         return null;
+    }
+
+    // ---------------- 底色重采：跟随系统深浅色 ----------------
+
+    /**
+     * 排一次底色重采（节流 700ms）。
+     *
+     * <p>卡片底色会随系统深浅色切换（浅色 #4478FD / 深色 #2A60EB），
+     * 只靠定位时采一次、再跨页面缓存，切到深色后就会把浅色模式的亮蓝涂到深色卡片上 ——
+     * 就是用户看到的那块蓝色方块。所以每次进页面 / 复用缓存锚点都按当前画面重采。
+     */
+    private static void scheduleResample() {
+        if (targetScroll == null) {
+            // 滚动容器还没就绪：不占节流时间戳，等下一次 attach 成功后再排
+            return;
+        }
+        long now = System.currentTimeMillis();
+        if (now - lastResampleAt < 700L) {
+            return;
+        }
+        lastResampleAt = now;
+        MAIN.postDelayed(BalanceOverlay::resampleBg, 120);
+    }
+
+    private static void resampleBg() {
+        if (RESAMPLING.get() && System.currentTimeMillis() - resamplingAt > 2500L) {
+            RESAMPLING.set(false);
+        }
+        View scroll = targetScroll;
+        Activity activity = hostActivity;
+        Rect box = anchor;
+        if (scroll == null || activity == null || box == null || LOCATING.get()) {
+            return;
+        }
+        if (!RESAMPLING.compareAndSet(false, true)) {
+            return;
+        }
+        resamplingAt = System.currentTimeMillis();
+        Bitmap bitmap = null;
+        try {
+            int width = scroll.getWidth();
+            int height = scroll.getHeight();
+            if (width <= 0 || height <= 0) {
+                RESAMPLING.set(false);
+                return;
+            }
+            bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+            final Bitmap target = bitmap;
+            final int[] loc = new int[2];
+            scroll.getLocationInWindow(loc);
+            final Rect viewBox = new Rect(box);
+            try {
+                viewBox.offset(0, -scroll.getScrollY());
+            } catch (Throwable ignored) {
+            }
+            Rect srcRect = new Rect(loc[0], loc[1], loc[0] + width, loc[1] + height);
+            MAIN.postDelayed(() -> {
+                try {
+                    PixelCopy.request(activity.getWindow(), srcRect, target,
+                            new PixelCopy.OnPixelCopyFinishedListener() {
+                                @Override
+                                public void onPixelCopyFinished(int result) {
+                                    try {
+                                        if (result == PixelCopy.SUCCESS) {
+                                            sampleAround(target, viewBox);
+                                        }
+                                    } finally {
+                                        recycle(target);
+                                        RESAMPLING.set(false);
+                                        invalidateScroll();
+                                    }
+                                }
+                            }, MAIN);
+                } catch (Throwable t) {
+                    recycle(target);
+                    RESAMPLING.set(false);
+                }
+            }, 60);
+        } catch (Throwable t) {
+            recycle(bitmap);
+            RESAMPLING.set(false);
+        }
+    }
+
+    /**
+     * 在数字矩形的上/下/左/右各采一圈像素，投票取众数当底色。
+     *
+     * <p>为什么不只采一个点：数字旁边可能压着小字或图标，单点撞上就是一块白。
+     * 多点投票既不怕个别脏点，又能同时得到「上方 / 下方」两个色值。
+     */
+    private static void sampleAround(Bitmap bitmap, Rect box) {
+        if (bitmap == null || box == null || box.width() <= 0 || box.height() <= 0) {
+            return;
+        }
+        java.util.HashMap<Integer, Integer> all = new java.util.HashMap<>();
+        java.util.HashMap<Integer, Integer> up = new java.util.HashMap<>();
+        java.util.HashMap<Integer, Integer> down = new java.util.HashMap<>();
+        java.util.HashMap<Integer, Integer> colorOf = new java.util.HashMap<>();
+        int stepX = Math.max(4, box.width() / 10);
+        for (int x = box.left; x <= box.right; x += stepX) {
+            vote(bitmap, x, box.top - 8, up, all, colorOf);
+            vote(bitmap, x, box.top - 14, up, all, colorOf);
+            vote(bitmap, x, box.bottom + 8, down, all, colorOf);
+            vote(bitmap, x, box.bottom + 14, down, all, colorOf);
+        }
+        int stepY = Math.max(4, box.height() / 8);
+        for (int y = box.top; y <= box.bottom; y += stepY) {
+            vote(bitmap, box.left - 10, y, null, all, colorOf);
+            vote(bitmap, box.right + 12, y, null, all, colorOf);
+            vote(bitmap, box.right + 24, y, null, all, colorOf);
+        }
+        int best = modeOf(all, colorOf, 0);
+        if (best == 0) {
+            return;
+        }
+        int top = modeOf(up, colorOf, best);
+        int bottom = modeOf(down, colorOf, best);
+        if (!nearColor(top, best)) {
+            top = best;
+        }
+        if (!nearColor(bottom, best)) {
+            bottom = best;
+        }
+        boolean changed = anchorBg != best;
+        anchorBg = best;
+        anchorBgTop = top;
+        anchorBgBottom = bottom;
+        cachedBg = best;
+        cachedBgTop = top;
+        cachedBgBottom = bottom;
+        Activity a = hostActivity;
+        if (a != null) {
+            cachedNight = isNight(a);
+        }
+        Logs.trace("余额覆盖层：重采底色 #" + Integer.toHexString(best)
+                + "（上 #" + Integer.toHexString(top) + " 下 #" + Integer.toHexString(bottom) + "）");
+        if (changed) {
+            dbg("底色更新 #" + Integer.toHexString(best) + "（night=" + cachedNight + "）");
+        }
+    }
+
+    private static void vote(Bitmap bitmap, int x, int y,
+                             java.util.Map<Integer, Integer> group,
+                             java.util.Map<Integer, Integer> all,
+                             java.util.Map<Integer, Integer> colorOf) {
+        if (x < 0 || y < 0 || x >= bitmap.getWidth() || y >= bitmap.getHeight()) {
+            return;
+        }
+        int c = bitmap.getPixel(x, y);
+        if ((c >>> 24) == 0) {
+            return;
+        }
+        int r = (c >> 16) & 0xFF;
+        int g = (c >> 8) & 0xFF;
+        int b = c & 0xFF;
+        if (r > 225 && g > 225 && b > 225) {
+            return; // 白字 / 高光不算底色
+        }
+        int key = (((c >> 16) & 0xF8) << 16) | (((c >> 8) & 0xF8) << 8) | (c & 0xF8);
+        if (!colorOf.containsKey(key)) {
+            colorOf.put(key, c | 0xFF000000);
+        }
+        bump(all, key);
+        if (group != null) {
+            bump(group, key);
+        }
+    }
+
+    private static void bump(java.util.Map<Integer, Integer> map, int key) {
+        Integer n = map.get(key);
+        map.put(key, n == null ? 1 : n + 1);
+    }
+
+    private static int modeOf(java.util.Map<Integer, Integer> map,
+                              java.util.Map<Integer, Integer> colorOf, int fallback) {
+        int bestKey = -1;
+        int bestCount = 0;
+        for (java.util.Map.Entry<Integer, Integer> e : map.entrySet()) {
+            if (e.getValue() > bestCount) {
+                bestCount = e.getValue();
+                bestKey = e.getKey();
+            }
+        }
+        if (bestKey < 0) {
+            return fallback;
+        }
+        Integer c = colorOf.get(bestKey);
+        return c == null ? fallback : c;
+    }
+
+    /** 两个颜色是否接近（每通道差不超过 40）：用来过滤采到异常色的上/下色。 */
+    private static boolean nearColor(int a, int b) {
+        return Math.abs(Color.red(a) - Color.red(b)) <= 40
+                && Math.abs(Color.green(a) - Color.green(b)) <= 40
+                && Math.abs(Color.blue(a) - Color.blue(b)) <= 40;
     }
 
     // ---------------- 核心：挂滚动容器的 dispatchDraw ----------------
@@ -923,7 +1176,8 @@ public final class BalanceOverlay {
 
         ShieldView(Activity activity) {
             super(activity);
-            fill.setColor(0xFFF5F6F8);
+            // 深色模式用页面背景色（实测 #171C2F），别闪一整屏白
+            fill.setColor(isNight(activity) ? 0xFF171C2F : 0xFFF5F6F8);
             setClickable(false);
             setFocusable(false);
         }

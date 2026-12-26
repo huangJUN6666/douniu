@@ -80,6 +80,7 @@ import android.app.Dialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.ContentResolver;
+import android.content.ContentValues;
 import android.content.Context;
 import android.content.ContextWrapper;
 import android.content.Intent;
@@ -108,7 +109,10 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.MediaStore;
 import android.text.Editable;
+import android.text.InputFilter;
+import android.text.InputType;
 import android.text.SpannableString;
 import android.text.TextUtils;
 import android.text.TextWatcher;
@@ -119,6 +123,7 @@ import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
+import android.view.inputmethod.EditorInfo;
 import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.EditText;
@@ -134,6 +139,8 @@ import com.doudi.module.Config;
 import com.doudi.module.hook.MessageListScanner;
 import com.doudi.module.hook.SessionBinder;
 import com.doudi.module.DouDiModule;
+import com.doudi.module.diag.SelfCheck;
+import com.doudi.module.vip.VipManager;
 import com.doudi.module.hook.AdModeHook;
 import com.doudi.module.hook.BalanceMask;
 import com.doudi.module.hook.GroupAutoReply;
@@ -190,12 +197,15 @@ public final class PanelBuilder {
     private static final String[] TABS;
     private static Typeface mediumFace;
     private static final String[] TAB_HINTS;
+    private static final String[] HG_TAB_HINTS;
     private static final String CAT_CHAT = "聊天";
     private static final String CAT_VIDEO = "视频";
     private static final String CAT_PAY = "余额";
     private static final String CAT_COIN_TASK = "自动领取金币";
     private static final String CAT_FATFISH = "大肥鱼";
     private static final String CAT_FILTER = "内容过滤";
+    private static final String CAT_OTHER = "其他功能";
+    private static final String CAT_THEME = "抖音主题";
     private static Runnable sDetailRefresh;
     private static MediaPlayer voicePlayer;
     private static String voicePlaying;
@@ -206,6 +216,18 @@ public final class PanelBuilder {
     private static final int REQ_PICK_PERSONA = 3342;
     private static Runnable sRebuild;
     private static WeakReference<View> sRoot;
+
+    /**
+     * 当前面板根视图（面板没开着时返回 null）。
+     *
+     * <p>给其它钩子识别「这是模块自己的面板」用：面板是个独立 Dialog 窗口，
+     * 分享面板接管、文字扫描这些全进程找 View 的逻辑会把它一起扫进去，
+     * 结果把面板里的说明文字当成宿主的功能项接管掉（开关点不动）。
+     */
+    public static View panelRoot() {
+        return sRoot == null ? null : sRoot.get();
+    }
+
     private static WeakReference<Store> sStoreRef;
     private static WeakReference<Context> sCtxRef;
     private static final int[] ACCENTS;
@@ -303,6 +325,12 @@ public final class PanelBuilder {
         if (title == null) {
             return -1;
         }
+        if (title.contains("模块自检")) {
+            return 34;
+        }
+        if (title.contains("资产伪装")) {
+            return 35;
+        }
         if (CAT_CHAT.equals(title)) {
             return 21;
         }
@@ -318,11 +346,36 @@ public final class PanelBuilder {
         if (CAT_FATFISH.equals(title)) {
             return 5;
         }
+        if (CAT_THEME.equals(title)) {
+            return 4;
+        }
+        if (CAT_OTHER.equals(title)) {
+            return 33;
+        }
+        if ("主题配色".equals(title)) {
+            return 37;
+        }
+        if ("底栏换肤".equals(title)) {
+            return 38;
+        }
+        if ("底栏毛玻璃".equals(title)) {
+            return 39;
+        }
+        if ("界面强调色".equals(title)) {
+            return 40;
+        }
         if (title.contains("防撤回")) {
             return 22;
         }
+        if (title.contains("火花")) {
+            return 36;
+        }
         if (title.contains("沉浸")) {
             return 30;
+        }
+        if (title.contains("IP 属地") || title.contains("虚拟定位")
+                || title.contains("地图选点") || title.contains("定位地址")) {
+            return 32;
         }
         if (title.contains("发布时间") || title.contains("发布地")) {
             return 31;
@@ -451,6 +504,9 @@ public final class PanelBuilder {
         if (CAT_FILTER.equals(category)) {
             return -15817239;
         }
+        if (CAT_OTHER.equals(category)) {
+            return -11829718;
+        }
         return ACCENT;
     }
 
@@ -488,7 +544,13 @@ public final class PanelBuilder {
         FrameLayout content = new FrameLayout(ctx);
         LinearLayout.LayoutParams contentParams = new LinearLayout.LayoutParams(-1, 0, 1.0f);
         root.addView((View)content, (ViewGroup.LayoutParams)contentParams);
-        PageRenderer[] renderers = new PageRenderer[]{() -> homeTab(ctx, store, inHost), () -> featuresTab(ctx, store, inHost), () -> logTab(ctx), () -> settingsTab(ctx, store, inHost, onReopen)};
+        PageRenderer[] renderers = DouDiModule.isHongguo()
+                ? new PageRenderer[]{
+                        () -> hgHomeTab(ctx, store, inHost),
+                        () -> hgFeaturesTab(ctx, store, inHost),
+                        () -> logTab(ctx),
+                        () -> hgSettingsTab(ctx, store, inHost, onReopen)}
+                : new PageRenderer[]{() -> homeTab(ctx, store, inHost), () -> featuresTab(ctx, store, inHost), () -> logTab(ctx), () -> settingsTab(ctx, store, inHost, onReopen)};
         FrameLayout[] pages = new FrameLayout[renderers.length];
         for (int i = 0; i < renderers.length; ++i) {
             FrameLayout page = new FrameLayout(ctx);
@@ -628,7 +690,7 @@ public final class PanelBuilder {
         addTo(list, groupCard(ctx));
         // 交流群 2 紧跟 1 号卡，中间留 8dp，视觉上是一组
         addWithTopGap(list, qqGroupCard(ctx), ctx, 8.0f);
-        addTo(list, rewardCard(ctx));
+        addTo(list, vipCard(ctx, store));
         return wrapScroll(ctx, (View)list);
     }
 
@@ -748,7 +810,9 @@ public final class PanelBuilder {
         card.addView(divider(ctx));
         card.addView(categoryRow(ctx, store, host, inHost, CAT_FATFISH, "AI 按人设自己刷，代替固定节奏"));
         card.addView(divider(ctx));
-        card.addView(comingSoonRow(ctx, "抖音主题", "换主题、改配色，作者正在开发"));
+        card.addView(categoryRow(ctx, store, host, inHost, CAT_OTHER, "虚拟定位、IP 属地定位等工具"));
+        card.addView(divider(ctx));
+        card.addView(categoryRow(ctx, store, host, inHost, CAT_THEME, "主题配色、玻璃底栏，抖音界面跟着换肤"));
         addTo(list, (View)card);
         TextView tip = new TextView(ctx);
         tip.setText((CharSequence)"开关改动 2 秒内同步到抖音进程，无需重启。");
@@ -880,6 +944,22 @@ public final class PanelBuilder {
     }
 
     private static int categoryEnabled(Store store, String category) {
+        if (CAT_THEME.equals(category)) {
+            if (!store.getBoolean(Config.KEY_DY_THEME_ON, false)) {
+                return 0;
+            }
+            int count = 1;
+            if (store.getBoolean(Config.KEY_DY_THEME_BAR, true)) {
+                ++count;
+            }
+            if (store.getBoolean(Config.KEY_DY_THEME_GLASS, true)) {
+                ++count;
+            }
+            if (store.getBoolean(Config.KEY_DY_THEME_TINT, true)) {
+                ++count;
+            }
+            return count;
+        }
         if (CAT_FILTER.equals(category)) {
             int count = 0;
             if (store.getBoolean("skip_ad", false)) {
@@ -946,6 +1026,13 @@ public final class PanelBuilder {
         }
         if (CAT_COIN_TASK.equals(category)) {
             return store.getBoolean("coin_task", false) ? 1 : 0;
+        }
+        if (CAT_OTHER.equals(category)) {
+            int count = DouDiModule.isHongguo() && store.getBoolean("hg_adblock", true) ? 1 : 0;
+            if (store.getBoolean(Config.KEY_FAKE_LOC_ON, false)) {
+                ++count;
+            }
+            return count;
         }
         if (CAT_FATFISH.equals(category)) {
             // 这四个是一体的：只数 auto_flow 会出现「三个都开着，卡片却写 1 已启用」，
@@ -1026,6 +1113,14 @@ public final class PanelBuilder {
         } else if (CAT_CHAT.equals(category)) {
             card.addView(toggleRow(ctx, store, "anti_recall", "聊天防撤回", "对方撤回后消息仍保留在本地会话里", null));
             card.addView(divider(ctx));
+            card.addView(toggleRow(ctx, store, "spark_enabled", "自动续火花",
+                    "打开后每天给「有火花、但今天还没互动」的会话自动发一条消息（群火花默认也续，可在设置里关），每会话每天最多一条；点进设置改文案",
+                    () -> sparkDialog(ctx, store)));
+            card.addView(divider(ctx));
+            card.addView(navRow(ctx, "立即续火花",
+                    "马上检查所有带火花的会话，给今天还没互动的发一条（手动触发，不受开关影响）",
+                    () -> runSparkNow(ctx)));
+            card.addView(divider(ctx));
             card.addView(toggleRow(ctx, store, "dice_value", "自定义骰子", "发骰子时固定点数，0 为关闭", () -> diceDialog(ctx, store)));
             card.addView(divider(ctx));
             card.addView(toggleRow(ctx, store, "sticker_save", "会话表情包保存", "长按聊天里的表情 / 表情包，菜单里出现「保存表情」，可存到相册", null));
@@ -1104,7 +1199,7 @@ public final class PanelBuilder {
             card.addView(toggleRow(ctx, store, "auto_transfer", "自动接收转账", "私信收到转账后自动确认收款，金额计入统计", null));
             card.addView(divider(ctx));
             card.addView(navRow(ctx, "红包金额统计", moneySummary(), () -> moneyDialog(ctx)));
-        } else {
+        } else if (CAT_VIDEO.equals(category)) {
             card.addView(toggleRow(ctx, store, "auto_scroll", "自动刷视频", "", () -> scrollSecondsDialog(ctx, store)));
             // 「节奏设置」这一行删了：点「自动刷视频」这一行本身就进同一个设置面板，
             // 两个入口通向一个窗口，纯属多一层。
@@ -1133,9 +1228,532 @@ public final class PanelBuilder {
             // 2026-12-06：广告模式 / 0.01 广告记录下线。
             // 这两项依赖服务端竞价，客户端只能「喂信号」，实际收益不可控，
             // 长期挂着还容易被判定异常。入口和 hook 一起停掉，代码留在原处备查。
+        } else         if (CAT_THEME.equals(category)) {
+            final Runnable refresh = () -> new Handler(Looper.getMainLooper()).postDelayed(
+                    () -> showCategoryDetail(ctx, store, host, inHost, CAT_THEME), 200L);
+            card.addView(toggleRow(ctx, store, Config.KEY_DY_THEME_ON, "抖音主题",
+                    "开启后给抖音界面换肤：底栏圆角玻璃 + 品牌红换主题色；关掉立即恢复原样",
+                    null, refresh));
+            card.addView(divider(ctx));
+            card.addView(navRow(ctx, "主题配色", dyThemeSummary(store) + " · 点这一行换一套", () -> dyThemePresetDialog(ctx, store, refresh)));
+            card.addView(divider(ctx));
+            card.addView(toggleRow(ctx, store, Config.KEY_DY_THEME_BAR, "底栏换肤",
+                    "底部导航栏换成圆角主题底，选中项的图标和文字用主题色", null, refresh));
+            card.addView(divider(ctx));
+            card.addView(toggleRow(ctx, store, Config.KEY_DY_THEME_GLASS, "底栏毛玻璃",
+                    "底栏半透明，隐约透出后面的画面（只调透明度，不做实时模糊、不额外耗电）", null, refresh));
+            card.addView(divider(ctx));
+            card.addView(toggleRow(ctx, store, Config.KEY_DY_THEME_TINT, "界面强调色",
+                    "首页顶部标签等品牌红文字统一换成主题色", null, refresh));
+            card.addView(divider(ctx));
+            card.addView(dyThemePreview(ctx, store));
+            card.addView(divider(ctx));
+            TextView themeTip = new TextView(ctx);
+            themeTip.setText("生效范围：抖音主界面（底部导航可见的页面）。改动 1 秒内同步，无需重启抖音；关掉总开关按原样恢复。");
+            themeTip.setTextSize(2, 11.5f);
+            themeTip.setTextColor(SUB);
+            themeTip.setLineSpacing(dp(ctx, 2.0f), 1.0f);
+            themeTip.setPadding(dp(ctx, 2.0f), dp(ctx, 10.0f), dp(ctx, 2.0f), dp(ctx, 8.0f));
+            card.addView(themeTip);
+        } else         if (CAT_OTHER.equals(category)) {
+            final Runnable refresh = () -> new Handler(Looper.getMainLooper()).postDelayed(
+                    () -> showCategoryDetail(ctx, store, host, inHost, CAT_OTHER), 200L);
+            // 虚拟定位（位置定位）：改的是宿主定位模块吐出来的坐标与所在城市，
+            // 和下面走 VPN 出口 IP 的「IP 属地定位」不是同一条链路。
+            boolean fakeOn = store.getBoolean(Config.KEY_FAKE_LOC_ON, false);
+            card.addView(toggleRow(ctx, store, Config.KEY_FAKE_LOC_ON, "虚拟定位",
+                    (fakeOn ? "已开启 · 当前定位：" : "开启后把抖音定位改到所选地址 · 当前：")
+                            + fakeLocSummary(store),
+                    null, refresh));
+            card.addView(divider(ctx));
+            card.addView(navRow(ctx, "地图选点",
+                    fakeLocSummary(store) + " · 点这一行打开高德地图，拖动图钉对准位置保存",
+                    () -> fakeLocPicker(ctx, store, refresh)));
+            card.addView(divider(ctx));
+            // IP 属地定位：VPN 授权与 VpnService 都必须由模块 App 自己发起，
+            // 这里只做入口，点开跳到模块 App 的 VpnActivity（选省份/节点、连接、出口自检都在那边）。
+            boolean ipVip = VipManager.isVip(ctx);
+            card.addView(navRow(ctx, "IP 属地定位",
+                    ipVip ? "修改抖音 IP 属地（VPN 出口，选省份/节点）" : "捐赠开启全部功能后可用",
+                    () -> {
+                        if (!VipManager.isVip(ctx)) {
+                            Toast.makeText(ctx,
+                                    "未捐赠用户不能使用 IP 属地定位，请先捐赠开启全部功能",
+                                    Toast.LENGTH_SHORT).show();
+                            return;
+                        }
+                        openVpnActivity(ctx);
+                    }));
+            card.addView(divider(ctx));
+            // 红果去广告：抖音系也显示这一项（不显示开关/按钮，点了没反应），只有红果宿主里给开关。
+            if (DouDiModule.isHongguo()) {
+                card.addView(toggleRow(ctx, store, "hg_adblock", "红果去广告",
+                        "关闭红果短剧的中插、暂停、片尾与推荐流广告，并拦掉广告落地页", null));
+            } else {
+                card.addView(staticFeatureRow(ctx, "红果去广告",
+                        "关闭红果短剧的中插、暂停、片尾与推荐流广告（仅红果 App 生效）"));
+            }
         }
         addTo(list, (View)card);
         host.addView(wrapScroll(ctx, (View)list));
+    }
+
+    /** 打开模块 App 的 IP 属地定位页；宿主包名一并带过去，VPN 只接管这个包。 */
+    private static void openVpnActivity(Context ctx) {
+        try {
+            // 以前直接从宿主进程 startActivity 跳 VpnActivity，抖音会先弹一道
+            // 「风险提示 · 您即将前往第三方应用…返回(2s)」倒计时，用户不想要。
+            // 改成先构造 PendingIntent 再由系统发送：绕开抖音自己那层跳转拦截，
+            // 也不会让模块 App 从后台被拉起（ColorOS 会拦跨应用启动组件）。
+            String hostPkg = ctx.getPackageName();
+            Intent i = new Intent();
+            i.setClassName(MODULE_PACKAGE, "com.doudi.module.ui.VpnActivity");
+            i.putExtra("host_pkg", hostPkg);
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            android.app.PendingIntent pi = android.app.PendingIntent.getActivity(
+                    ctx, 1001, i,
+                    android.app.PendingIntent.FLAG_UPDATE_CURRENT
+                            | android.app.PendingIntent.FLAG_IMMUTABLE);
+            pi.send();
+            Logs.add("IP 属地定位：已发送 PendingIntent 拉起 VpnActivity host=" + hostPkg);
+        } catch (Throwable t) {
+            Logs.error("IP 属地定位：打不开 VpnActivity " + t);
+            try {
+                android.widget.Toast.makeText(ctx,
+                        "打不开 IP 属地定位页：" + t.getClass().getSimpleName(),
+                        android.widget.Toast.LENGTH_LONG).show();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 虚拟定位（位置定位）：选择地址 / 手动经纬度
+    // ------------------------------------------------------------------
+
+    private static String fakeLocSummary(Store store) {
+        double fallbackLat = 39.904200;
+        double fallbackLng = 116.407400;
+        String latRaw = store.getString(Config.KEY_FAKE_LOC_LAT, null);
+        String lngRaw = store.getString(Config.KEY_FAKE_LOC_LNG, null);
+        boolean neverSet = trimToEmpty(latRaw).isEmpty() && trimToEmpty(lngRaw).isEmpty();
+        String lat = coordText(latRaw, fallbackLat, 90.0);
+        String lng = coordText(lngRaw, fallbackLng, 180.0);
+        String province = trimToEmpty(store.getString(Config.KEY_FAKE_LOC_PROVINCE, ""));
+        String city = trimToEmpty(store.getString(Config.KEY_FAKE_LOC_CITY, ""));
+        String district = trimToEmpty(store.getString(Config.KEY_FAKE_LOC_DISTRICT, ""));
+        String name = trimToEmpty(store.getString(Config.KEY_FAKE_LOC_NAME, ""));
+        if (neverSet && joinPlace(province, city, district).isEmpty() && name.isEmpty()) {
+            // 还没配置过：默认北京市，避免显示成一片空白的「手动坐标」
+            province = Config.DEFAULT_FAKE_LOC_PROVINCE;
+            city = Config.DEFAULT_FAKE_LOC_CITY;
+            name = Config.DEFAULT_FAKE_LOC_NAME;
+        }
+        String addr = joinPlace(province, city, district);
+        if (addr.isEmpty()) {
+            addr = name;
+        }
+        if (addr.isEmpty()) {
+            addr = "手动坐标";
+        }
+        return addr + "（" + lat + ", " + lng + "）";
+    }
+
+    private static String trimToEmpty(String value) {
+        return value == null ? "" : value.trim();
+    }
+
+    /** 省市区拼接去重：北京市 + 北京市 + 东城区 → 北京市东城区。 */
+    private static String joinPlace(String province, String city, String district) {
+        StringBuilder sb = new StringBuilder();
+        appendPlace(sb, province);
+        appendPlace(sb, city);
+        appendPlace(sb, district);
+        return sb.toString();
+    }
+
+    private static void appendPlace(StringBuilder sb, String part) {
+        if (part == null || part.isEmpty()) {
+            return;
+        }
+        String cur = sb.toString();
+        if (cur.isEmpty()) {
+            sb.append(part);
+        } else if (cur.contains(part) || part.contains(cur)) {
+            if (part.length() > cur.length()) {
+                sb.setLength(0);
+                sb.append(part);
+            }
+        } else {
+            sb.append(part);
+        }
+    }
+
+    private static String coordText(String raw, double def, double limit) {
+        double value = parseCoord(raw, def);
+        if (value > limit || value < -limit) {
+            value = def;
+        }
+        return String.format(java.util.Locale.US, "%.6f", value);
+    }
+
+    private static double parseCoord(String raw, double def) {
+        try {
+            double v = Double.parseDouble(raw == null ? "" : raw.trim());
+            if (Double.isNaN(v) || Double.isInfinite(v)) {
+                return def;
+            }
+            return v;
+        } catch (Throwable t) {
+            return def;
+        }
+    }
+
+    private static double clampCoord(double value, double limit) {
+        if (Double.isNaN(value) || Double.isInfinite(value)) {
+            return 0.0;
+        }
+        if (value > limit) {
+            return limit;
+        }
+        if (value < -limit) {
+            return -limit;
+        }
+        return value;
+    }
+
+    /** WebView 地图 → Java 的中心点回调。 */
+    private interface CenterListener {
+        void onCenter(double lat, double lng);
+    }
+
+    /** 给 WebView 注入的 JS 桥：地图拖动/缩放结束后把新中心点报上来。 */
+    private static final class MapBridge {
+        private final CenterListener listener;
+
+        MapBridge(CenterListener listener) {
+            this.listener = listener;
+        }
+
+        @android.webkit.JavascriptInterface
+        public void onCenter(double lat, double lng) {
+            if (listener != null) {
+                try {
+                    listener.onCenter(lat, lng);
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
+    private static void fakeLocPicker(Context ctx, Store store, Runnable refresh) {
+        final double[] current = {
+                parseCoord(store.getString(Config.KEY_FAKE_LOC_LAT, null), 39.904200),
+                parseCoord(store.getString(Config.KEY_FAKE_LOC_LNG, null), 116.407400),
+        };
+        current[0] = clampCoord(current[0], 90.0);
+        current[1] = clampCoord(current[1], 180.0);
+
+        LinearLayout card = new LinearLayout(ctx);
+        card.setOrientation(1);
+        card.setPadding(0, dp(ctx, 14.0f), 0, dp(ctx, 14.0f));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(CARD);
+        bg.setCornerRadius((float)dp(ctx, 24.0f));
+        bg.setStroke(Math.max(1, dp(ctx, 0.5f)), STROKE);
+        card.setBackground((Drawable)bg);
+
+        TextView title = new TextView(ctx);
+        title.setText((CharSequence)"虚拟定位 · 高德地图选点");
+        title.setTextSize(2, 19.0f);
+        title.setTextColor(TEXT);
+        title.setTypeface(medium());
+        title.setPadding(dp(ctx, 22.0f), 0, dp(ctx, 22.0f), 0);
+        card.addView((View)title);
+
+        TextView tip = new TextView(ctx);
+        tip.setText((CharSequence)"拖动地图，让图钉尖端对准要定位的位置，点「保存定位」即可生效");
+        tip.setTextSize(2, 12.0f);
+        tip.setTextColor(SUB);
+        tip.setPadding(dp(ctx, 22.0f), dp(ctx, 6.0f), dp(ctx, 22.0f), dp(ctx, 10.0f));
+        card.addView((View)tip);
+
+        FrameLayout mapBox = new FrameLayout(ctx);
+        int mapHeight = Math.min(dp(ctx, 430.0f),
+                (int)(ctx.getResources().getDisplayMetrics().heightPixels * 0.46f));
+        LinearLayout.LayoutParams mapLp = new LinearLayout.LayoutParams(-1, mapHeight);
+        mapLp.leftMargin = dp(ctx, 12.0f);
+        mapLp.rightMargin = dp(ctx, 12.0f);
+
+        final android.webkit.WebView web = new android.webkit.WebView(ctx);
+        // 地图底色：瓦片没加载出来时也像一张浅色底图，不会是一块白板
+        web.setBackgroundColor(-986897);
+        android.webkit.WebSettings settings = web.getSettings();
+        settings.setJavaScriptEnabled(true);
+        settings.setDomStorageEnabled(true);
+        settings.setLoadsImagesAutomatically(true);
+        settings.setSupportZoom(false);
+        settings.setBuiltInZoomControls(false);
+        settings.setUseWideViewPort(true);
+        settings.setLoadWithOverviewMode(true);
+        web.setVerticalScrollBarEnabled(false);
+        web.setHorizontalScrollBarEnabled(false);
+        web.setWebViewClient(new android.webkit.WebViewClient());
+        mapBox.addView((View)web, new FrameLayout.LayoutParams(-1, -1));
+        card.addView((View)mapBox, (ViewGroup.LayoutParams)mapLp);
+
+        final TextView status = new TextView(ctx);
+        status.setTextSize(2, 12.0f);
+        status.setTextColor(SUB);
+        status.setLineSpacing(dp(ctx, 2.0f), 1.0f);
+        status.setPadding(dp(ctx, 22.0f), dp(ctx, 10.0f), dp(ctx, 22.0f), 0);
+        card.addView((View)status);
+
+        final Handler mainHandler = new Handler(Looper.getMainLooper());
+        final Runnable[] updateStatus = new Runnable[1];
+        updateStatus[0] = () -> {
+            com.doudi.module.util.Places.Near near =
+                    com.doudi.module.util.Places.nearest(ctx, current[0], current[1]);
+            status.setText((CharSequence)("当前位置：" + com.doudi.module.util.Places.describe(near)
+                    + "（" + String.format(java.util.Locale.US, "%.6f, %.6f", current[0], current[1]) + "）"));
+        };
+
+        web.addJavascriptInterface(new MapBridge((lat, lng) -> {
+            if (lat < -85.0 || lat > 85.0 || lng < -180.0 || lng > 180.0) {
+                return;
+            }
+            mainHandler.post(() -> {
+                current[0] = lat;
+                current[1] = lng;
+                updateStatus[0].run();
+            });
+        }), "DoudiMap");
+
+        web.loadDataWithBaseURL("https://doudi.local/",
+                buildMapHtml(current[0], current[1], 15), "text/html", "utf-8", null);
+        updateStatus[0].run();
+
+        LinearLayout actions = new LinearLayout(ctx);
+        actions.setOrientation(0);
+        actions.setPadding(dp(ctx, 17.0f), 0, dp(ctx, 17.0f), 0);
+        LinearLayout.LayoutParams actionsLp = new LinearLayout.LayoutParams(-1, -2);
+        actionsLp.topMargin = dp(ctx, 14.0f);
+        card.addView((View)actions, (ViewGroup.LayoutParams)actionsLp);
+
+        final Dialog dialog = new Dialog(ctx, 0x1030130);
+        TextView cancel = sheetButton(ctx, "取消", false);
+        cancel.setOnClickListener(v -> dialog.dismiss());
+        actions.addView((View)cancel, (ViewGroup.LayoutParams)sheetButtonParams(ctx));
+
+        TextView save = sheetButton(ctx, "保存定位", true);
+        save.setOnClickListener(v -> {
+            double lat = current[0];
+            double lng = current[1];
+            com.doudi.module.util.Places.Near near =
+                    com.doudi.module.util.Places.nearest(ctx, lat, lng);
+            String province = "";
+            String city = "";
+            String district = "";
+            String name = "";
+            if (near != null && near.km <= 120.0) {
+                province = near.place.province;
+                city = near.place.city;
+                district = near.place.district;
+                name = near.place.district.isEmpty() ? near.place.name : near.place.district;
+            }
+            String latStr = String.format(java.util.Locale.US, "%.6f", lat);
+            String lngStr = String.format(java.util.Locale.US, "%.6f", lng);
+            store.putString(Config.KEY_FAKE_LOC_LAT, latStr);
+            store.putString(Config.KEY_FAKE_LOC_LNG, lngStr);
+            store.putString(Config.KEY_FAKE_LOC_PROVINCE, province);
+            store.putString(Config.KEY_FAKE_LOC_CITY, city);
+            store.putString(Config.KEY_FAKE_LOC_DISTRICT, district);
+            store.putString(Config.KEY_FAKE_LOC_NAME, name);
+            store.putBoolean(Config.KEY_FAKE_LOC_ON, true);
+            String addr = com.doudi.module.util.Places.describe(near);
+            Logs.add("虚拟定位：地图选点 " + addr + " lat=" + latStr + " lng=" + lngStr + " 开关=开");
+            Toast.makeText(ctx, "已保存定位：" + addr + "（" + latStr + ", " + lngStr + "）",
+                    Toast.LENGTH_SHORT).show();
+            dialog.dismiss();
+            if (refresh != null) {
+                refresh.run();
+            }
+        });
+        actions.addView((View)save, (ViewGroup.LayoutParams)sheetButtonParams(ctx));
+
+        dialog.setOnDismissListener(d -> {
+            try {
+                web.removeJavascriptInterface("DoudiMap");
+                web.loadUrl("about:blank");
+                web.destroy();
+            } catch (Throwable ignored) {
+            }
+        });
+        dialog.setContentView((View)card);
+        dialog.setCanceledOnTouchOutside(true);
+        dialog.show();
+        Window window = dialog.getWindow();
+        if (window != null) {
+            window.setBackgroundDrawable((Drawable)new ColorDrawable(0));
+            window.setLayout((int)((float)ctx.getResources().getDisplayMetrics().widthPixels * 0.92f), -2);
+        }
+    }
+
+    /** 高德底图选点页（离线 HTML：只用高德瓦片 + 自绘拖动/缩放，不依赖任何在线脚本）。 */
+    private static String buildMapHtml(double lat, double lng, int zoom) {
+        String html = """
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<style>
+html,body{margin:0;padding:0;height:100%;overflow:hidden;background:#f0ede6;}
+#map{position:absolute;left:0;top:0;right:0;bottom:0;overflow:hidden;touch-action:none;cursor:grab;}
+.tile{position:absolute;width:256px;height:256px;user-select:none;-webkit-user-drag:none;pointer-events:none;}
+#pin{position:absolute;left:50%;top:50%;width:38px;height:50px;margin-left:-19px;margin-top:-50px;pointer-events:none;z-index:5;}
+#pin svg{filter:drop-shadow(0 2px 3px rgba(0,0,0,.35));}
+#zoom{position:absolute;right:12px;bottom:14px;z-index:6;display:flex;flex-direction:column;}
+#zoom button{width:40px;height:40px;margin-top:8px;border:none;border-radius:10px;background:#fff;color:#222;font-size:22px;line-height:40px;padding:0;box-shadow:0 2px 6px rgba(0,0,0,.25);}
+#loading{position:absolute;left:50%;top:10px;transform:translateX(-50%);z-index:7;background:rgba(0,0,0,.65);color:#fff;font-size:12px;padding:4px 12px;border-radius:12px;}
+</style>
+</head>
+<body>
+<div id="map"><div id="tiles"></div></div>
+<div id="pin"><svg viewBox="0 0 38 50" width="38" height="50"><path d="M19 2C10.2 2 3 9.1 3 17.8c0 11.2 14.1 27.2 15.3 28.7.4.5 1 .5 1.4 0C20.9 45 35 29 35 17.8 35 9.1 27.8 2 19 2z" fill="#FE2C55"/><circle cx="19" cy="18" r="6.6" fill="#fff"/></svg></div>
+<div id="zoom"><button id="zin">＋</button><button id="zout">－</button></div>
+<div id="loading">地图加载中…</div>
+<script>
+var TILE=256,MINZ=4,MAXZ=18;
+var zoom=__ZOOM__;
+var center={lat:__LAT__,lng:__LNG__};
+var tiles=document.getElementById('tiles');
+var mapEl=document.getElementById('map');
+var loadingEl=document.getElementById('loading');
+var pool={},pointers={},dragging=false,lastX=0,lastY=0,pinchDist=0,notifyTimer=null;
+function worldSize(z){return TILE*Math.pow(2,z);}
+function lngToX(lng,z){return (lng+180)/360*worldSize(z);}
+function latToY(lat,z){var s=Math.sin(lat*Math.PI/180);s=Math.max(-0.9999,Math.min(0.9999,s));return (0.5-Math.log((1+s)/(1-s))/(4*Math.PI))*worldSize(z);}
+function xToLng(x,z){return x/worldSize(z)*360-180;}
+function yToLat(y,z){var n=Math.PI-2*Math.PI*y/worldSize(z);return 180/Math.PI*Math.atan(0.5*(Math.exp(n)-Math.exp(-n)));}
+function centerPx(){return {x:lngToX(center.lng,zoom),y:latToY(center.lat,zoom)};}
+function render(){
+  var w=mapEl.clientWidth,h=mapEl.clientHeight;
+  if(w<10||h<10)return;
+  var c=centerPx();
+  var left=c.x-w/2,top=c.y-h/2;
+  var n=Math.pow(2,zoom);
+  var x0=Math.floor(left/TILE),x1=Math.floor((left+w)/TILE);
+  var y0=Math.floor(top/TILE),y1=Math.floor((top+h)/TILE);
+  var seen={};
+  for(var ty=y0;ty<=y1;ty++){
+    if(ty<0||ty>=n)continue;
+    for(var tx=x0;tx<=x1;tx++){
+      var wrap=((tx%n)+n)%n;
+      var k=zoom+'_'+wrap+'_'+ty;
+      seen[k]=1;
+      var img=pool[k];
+      if(!img){
+        img=document.createElement('img');
+        img.className='tile';
+        img.draggable=false;
+        img.onload=function(){loadingEl.style.display='none';};
+        img.onerror=function(){loadingEl.style.display='none';this.style.visibility='hidden';};
+        img.src='https://webrd0'+(Math.abs(tx+ty)%4+1)+'.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=1&style=8&x='+tx+'&y='+ty+'&z='+zoom;
+        pool[k]=img;
+        tiles.appendChild(img);
+      }
+      img.style.left=(tx*TILE-left)+'px';
+      img.style.top=(ty*TILE-top)+'px';
+    }
+  }
+  for(var key in pool){
+    if(!seen[key]){
+      var el=pool[key];
+      if(el.parentNode)el.parentNode.removeChild(el);
+      delete pool[key];
+    }
+  }
+}
+function clampCenter(){
+  if(center.lat>85)center.lat=85;
+  if(center.lat<-85)center.lat=-85;
+  while(center.lng>180)center.lng-=360;
+  while(center.lng<-180)center.lng+=360;
+}
+function panBy(dx,dy){
+  var c=centerPx();
+  center.lng=xToLng(c.x+dx,zoom);
+  center.lat=yToLat(c.y+dy,zoom);
+  clampCenter();
+  render();
+}
+function zoomBy(delta){
+  var z=Math.max(MINZ,Math.min(MAXZ,zoom+delta));
+  if(z===zoom)return;
+  zoom=z;
+  render();
+  notifySoon();
+}
+function notify(){
+  if(window.DoudiMap&&DoudiMap.onCenter){try{DoudiMap.onCenter(center.lat,center.lng);}catch(e){}}
+}
+function notifySoon(){
+  if(notifyTimer)clearTimeout(notifyTimer);
+  notifyTimer=setTimeout(notify,120);
+}
+function pointerList(){var a=[];for(var id in pointers){a.push(pointers[id]);}return a;}
+mapEl.addEventListener('pointerdown',function(e){
+  pointers[e.pointerId]={x:e.clientX,y:e.clientY};
+  if(pointerList().length===1){dragging=true;lastX=e.clientX;lastY=e.clientY;pinchDist=0;}
+  try{mapEl.setPointerCapture(e.pointerId);}catch(err){}
+  e.preventDefault();
+});
+mapEl.addEventListener('pointermove',function(e){
+  var p=pointers[e.pointerId];
+  if(!p)return;
+  p.x=e.clientX;p.y=e.clientY;
+  var list=pointerList();
+  if(list.length>=2){
+    dragging=false;
+    var dx=list[0].x-list[1].x,dy=list[0].y-list[1].y;
+    var d=Math.sqrt(dx*dx+dy*dy);
+    if(pinchDist>0){
+      if(d>pinchDist*1.22){pinchDist=d;zoomBy(1);}
+      else if(d<pinchDist*0.82){pinchDist=d;zoomBy(-1);}
+    }else{pinchDist=d;}
+    return;
+  }
+  if(!dragging)return;
+  var mx=e.clientX-lastX,my=e.clientY-lastY;
+  lastX=e.clientX;lastY=e.clientY;
+  if(mx!==0||my!==0){panBy(-mx,-my);notifySoon();}
+});
+function pointerEnd(e){
+  delete pointers[e.pointerId];
+  var list=pointerList();
+  if(list.length===0){dragging=false;pinchDist=0;notify();}
+  else if(list.length===1){dragging=true;lastX=list[0].x;lastY=list[0].y;pinchDist=0;}
+}
+mapEl.addEventListener('pointerup',pointerEnd);
+mapEl.addEventListener('pointercancel',pointerEnd);
+mapEl.addEventListener('pointerleave',function(e){if(pointers[e.pointerId]&&e.pointerType==='mouse')pointerEnd(e);});
+mapEl.addEventListener('wheel',function(e){
+  e.preventDefault();
+  zoomBy(e.deltaY<0?1:-1);
+},{passive:false});
+document.getElementById('zin').addEventListener('click',function(e){e.stopPropagation();zoomBy(1);});
+document.getElementById('zout').addEventListener('click',function(e){e.stopPropagation();zoomBy(-1);});
+window.addEventListener('resize',function(){render();});
+setTimeout(function(){render();notify();},50);
+setTimeout(function(){loadingEl.style.display='none';},4000);
+</script>
+</body>
+</html>
+""";
+        return html.replace("__LAT__", String.format(java.util.Locale.US, "%.6f", lat))
+                .replace("__LNG__", String.format(java.util.Locale.US, "%.6f", lng))
+                .replace("__ZOOM__", String.valueOf(zoom));
     }
 
     private static View toggleRow(Context ctx, Store store, String key, String title, String desc, Runnable gearAction) {
@@ -1193,7 +1811,12 @@ public final class PanelBuilder {
             text.addView((View)sub);
         }
         row.addView((View)text, (ViewGroup.LayoutParams)new LinearLayout.LayoutParams(0, -2, 1.0f));
-        boolean checked = key.equals("dice_value") ? store.getInt(key, 0) >= 1 : store.getBoolean(key, key.equals("bg_watch"));
+        boolean defaultOn = key.equals("bg_watch") || key.equals("hg_adblock")
+                || key.equals(Config.KEY_DY_THEME_BAR)
+                || key.equals(Config.KEY_DY_THEME_GLASS)
+                || key.equals(Config.KEY_DY_THEME_TINT);
+        boolean checked = key.equals("dice_value") ? store.getInt(key, 0) >= 1
+                : store.getBoolean(key, defaultOn);
         SwitchView toggle = new SwitchView(ctx, checked);
         toggle.setOnChange(() -> {
             boolean isChecked = toggle.isChecked();
@@ -1302,6 +1925,44 @@ public final class PanelBuilder {
             }
         });
         row.addView((View)toggle, (ViewGroup.LayoutParams)new LinearLayout.LayoutParams(dp(ctx, 46.0f), dp(ctx, 28.0f)));
+        return row;
+    }
+
+    /**
+     * 和开关行长得一样、但右侧没有开关的静态行。
+     *
+     * <p>用在「红果去广告」：抖音系也能看到这个功能，但它只在红果宿主里生效，
+     * 所以不给启动按钮，避免误点开关以为能在抖音里去红果的广告。
+     */
+    private static View staticFeatureRow(Context ctx, String title, String desc) {
+        LinearLayout row = new LinearLayout(ctx);
+        row.setOrientation(0);
+        row.setGravity(16);
+        row.setPadding(0, dp(ctx, 15.0f), 0, dp(ctx, 15.0f));
+        int icon = iconFor(title);
+        if (icon >= 0) {
+            LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(dp(ctx, 20.0f), dp(ctx, 20.0f));
+            iconLp.rightMargin = dp(ctx, 14.0f);
+            row.addView(iconView(ctx, icon), (ViewGroup.LayoutParams)iconLp);
+        }
+        LinearLayout text = new LinearLayout(ctx);
+        text.setOrientation(1);
+        TextView name = new TextView(ctx);
+        name.setText((CharSequence)title);
+        name.setTextSize(2, 16.0f);
+        name.setTextColor(TEXT);
+        name.setTypeface(medium());
+        text.addView((View)name);
+        if (desc != null && !desc.isEmpty()) {
+            TextView sub = new TextView(ctx);
+            sub.setText((CharSequence)desc);
+            sub.setTextSize(2, 12.0f);
+            sub.setTextColor(SUB);
+            sub.setLineSpacing((float)dp(ctx, 2.0f), 1.0f);
+            sub.setPadding(0, dp(ctx, 3.0f), 0, 0);
+            text.addView((View)sub);
+        }
+        row.addView((View)text, (ViewGroup.LayoutParams)new LinearLayout.LayoutParams(0, -2, 1.0f));
         return row;
     }
 
@@ -1577,6 +2238,12 @@ public final class PanelBuilder {
         row.setGravity(16);
         row.setPadding(0, dp(ctx, 15.0f), 0, dp(ctx, 15.0f));
         row.setOnClickListener(v -> balanceDialog(ctx, store));
+        int icon = iconFor("资产伪装");
+        if (icon >= 0) {
+            LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(dp(ctx, 20.0f), dp(ctx, 20.0f));
+            iconLp.rightMargin = dp(ctx, 14.0f);
+            row.addView(iconView(ctx, icon), (ViewGroup.LayoutParams)iconLp);
+        }
         LinearLayout text = new LinearLayout(ctx);
         text.setOrientation(1);
         LinearLayout titleRow = new LinearLayout(ctx);
@@ -1957,17 +2624,40 @@ public final class PanelBuilder {
         LinearLayout content = new LinearLayout(ctx);
         content.setOrientation(1);
         content.setPadding(dp(ctx, 20.0f), dp(ctx, 8.0f), dp(ctx, 20.0f), dp(ctx, 8.0f));
+        TextView tip = new TextView(ctx);
+        tip.setText((CharSequence)"四个值都能直接改，点「确定」立即生效（100 ~ 10000 毫秒）。"
+                + "点输入框会全选原值，直接输新数字即可。");
+        tip.setTextSize(2, 11.0f);
+        tip.setTextColor(SUB);
+        tip.setPadding(0, 0, 0, dp(ctx, 6.0f));
+        content.addView((View)tip);
         EditText privateMin = numberField(ctx, content, "私聊最小延迟（毫秒）", store.getInt("delay_min_private", 200), "随机延迟下限，内置最小保护 100ms");
         EditText privateMax = numberField(ctx, content, "私聊最大延迟（毫秒）", store.getInt("delay_max_private", 500), "实际在 [最小, 最大] 区间随机");
         EditText groupMin = numberField(ctx, content, "群聊最小延迟（毫秒）", store.getInt("delay_min_group", 300), "群聊红包的随机下限");
         EditText groupMax = numberField(ctx, content, "群聊最大延迟（毫秒）", store.getInt("delay_max_group", 800), "群聊红包的随机上限");
         sheet(ctx, "自动抢红包", (View)content, "取消", null, "确定", () -> {
-            store.putInt("delay_min_private", parseInt(privateMin, 200));
-            store.putInt("delay_max_private", parseInt(privateMax, 500));
-            store.putInt("delay_min_group", parseInt(groupMin, 300));
-            store.putInt("delay_max_group", parseInt(groupMax, 800));
-            Logs.add("保存红包延迟 私聊[" + parseInt(privateMin, 200) + "," + parseInt(privateMax, 500) + "] 群聊[" + parseInt(groupMin, 300) + "," + parseInt(groupMax, 800) + "]");
+            // 保存前统一夹到合法区间：上限小于下限、填 0、填超大值都按就近边界处理，
+            // 避免「改了参数反而抢不到」。
+            int pm = clampDelay(parseInt(privateMin, 200), 100, 4000);
+            int pM = clampDelay(parseInt(privateMax, 500), pm, 10000);
+            int gm = clampDelay(parseInt(groupMin, 300), 100, 4000);
+            int gM = clampDelay(parseInt(groupMax, 800), gm, 10000);
+            store.putInt("delay_min_private", pm);
+            store.putInt("delay_max_private", pM);
+            store.putInt("delay_min_group", gm);
+            store.putInt("delay_max_group", gM);
+            Logs.add("保存红包延迟 私聊[" + pm + "," + pM + "] 群聊[" + gm + "," + gM + "] 立即生效");
+            try {
+                Toast.makeText(ctx, "已保存 · 私聊 " + pm + "~" + pM + "ms · 群聊 "
+                        + gm + "~" + gM + "ms", Toast.LENGTH_SHORT).show();
+            } catch (Throwable ignored) {
+            }
         });
+    }
+
+    /** 夹到 [min, max]；用于延迟参数，保证上限不会小于下限。 */
+    private static int clampDelay(int value, int min, int max) {
+        return Math.max(min, Math.min(max, value));
     }
 
     private static void adModeDialog(Context ctx, Store store) {
@@ -4288,6 +4978,55 @@ public final class PanelBuilder {
         sheet(ctx, "说明", (View)content, null, null, "知道了", null);
     }
 
+    /** 自动续火花设置：文案 + 是否连群聊火花一起续。 */
+    private static void sparkDialog(Context ctx, Store store) {
+        LinearLayout content = new LinearLayout(ctx);
+        content.setOrientation(1);
+        content.setPadding(dp(ctx, 20.0f), dp(ctx, 8.0f), dp(ctx, 20.0f), dp(ctx, 8.0f));
+        TextView label = new TextView(ctx);
+        label.setText((CharSequence)"续火花文案（每个会话每天最多发这一条）");
+        label.setTextSize(2, 12.0f);
+        label.setTextColor(SUB);
+        content.addView((View)label);
+        EditText input = new EditText(ctx);
+        input.setSingleLine(true);
+        input.setText((CharSequence)store.getString("spark_text", "续火花"));
+        input.setHint((CharSequence)"续火花");
+        input.setTextSize(2, 15.0f);
+        input.setFilters(new InputFilter[]{new InputFilter.LengthFilter(100)});
+        input.setPadding(dp(ctx, 2.0f), dp(ctx, 8.0f), dp(ctx, 2.0f), dp(ctx, 8.0f));
+        content.addView((View)input);
+        CheckBox groups = new CheckBox(ctx);
+        groups.setText((CharSequence)"群聊里的群火花也自动续（默认开；不想在群里自动发言可关掉）");
+        groups.setTextSize(2, 12.5f);
+        groups.setChecked(store.getBoolean("spark_group", true));
+        content.addView((View)groups);
+        TextView hint = new TextView(ctx);
+        hint.setText((CharSequence)"判断依据是抖音会话数据里的火花状态，只给「有火花且今天还没互动」的会话发，"
+                + "已经聊过的、火花已熄灭的都不发；发送走后台直发，不切页面也不弹键盘。");
+        hint.setTextSize(2, 11.5f);
+        hint.setTextColor(SUB);
+        hint.setLineSpacing((float)dp(ctx, 3.0f), 1.0f);
+        hint.setPadding(0, dp(ctx, 6.0f), 0, 0);
+        content.addView((View)hint);
+        sheet(ctx, "自动续火花", (View)content, "取消", null, "保存", () -> {
+            String text = input.getText().toString().trim();
+            store.putString("spark_text", text);
+            store.putBoolean("spark_group", groups.isChecked());
+            Logs.add("自动续火花文案 = " + (text.isEmpty() ? "（默认）续火花" : text)
+                    + "，群聊=" + (groups.isChecked() ? "也续" : "跳过"));
+        });
+    }
+
+    private static void runSparkNow(Context ctx) {
+        Toast.makeText((Context)ctx, (CharSequence)"正在检查火花并补发…", (int)0).show();
+        new Thread(() -> {
+            String result = com.doudi.module.hook.AutoSpark.runOnce(true);
+            new Handler(Looper.getMainLooper()).post(
+                    () -> Toast.makeText((Context)ctx, (CharSequence)result, (int)1).show());
+        }, "doudi-spark-now").start();
+    }
+
     private static void diceDialog(Context ctx, Store store) {
         LinearLayout content = new LinearLayout(ctx);
         content.setOrientation(1);
@@ -4308,9 +5047,16 @@ public final class PanelBuilder {
         title.setPadding(0, dp(ctx, 10.0f), 0, 0);
         parent.addView((View)title);
         EditText input = new EditText(ctx);
-        input.setInputType(2);
+        input.setInputType((int)InputType.TYPE_CLASS_NUMBER);
+        input.setSingleLine(true);
         input.setText((CharSequence)String.valueOf(value));
-        input.setTextSize(2, 14.0f);
+        input.setTextSize(2, 16.0f);
+        // 点进来全选：改 200→300 不用先删三位，直接输入就覆盖。
+        input.setSelectAllOnFocus(true);
+        input.setImeOptions((int)EditorInfo.IME_ACTION_DONE);
+        // 延迟最大 10000ms，5 位够用；顺手挡住粘贴进来的超长内容。
+        input.setFilters(new InputFilter[]{new InputFilter.LengthFilter(5)});
+        input.setPadding(dp(ctx, 2.0f), dp(ctx, 8.0f), dp(ctx, 2.0f), dp(ctx, 8.0f));
         parent.addView((View)input);
         TextView desc = new TextView(ctx);
         desc.setText((CharSequence)hint);
@@ -4366,8 +5112,17 @@ public final class PanelBuilder {
 
     private static void showSettingsMain(Context ctx, Store store, boolean inHost, Runnable onReopen, FrameLayout host) {
         host.removeAllViews();
+        // 每次进设置页都同步一次 VIP 状态，其他宿主（极速版/火山版/精选/红果）重启后才能拿到
+        syncVipToApp(ctx);
         LinearLayout list = column(ctx);
         addTo(list, userCard(ctx), dp(ctx, 0.0f));
+        list.addView(sectionTitle(ctx, "捐赠"));
+        LinearLayout donateEntry = card(ctx);
+        donateEntry.addView(navRow(ctx, "捐赠开启全部功能",
+                VipManager.isVip(ctx) ? "已解锁全部功能" : "捐赠解锁全部功能",
+                () -> showDonatePage(ctx, store, host, inHost,
+                        () -> showSettingsMain(ctx, store, inHost, onReopen, host))));
+        addTo(list, (View) donateEntry);
         list.addView(sectionTitle(ctx, "界面"));
         LinearLayout uiCard = card(ctx);
         uiCard.addView(themePresetRow(ctx, store, onReopen));
@@ -4385,6 +5140,10 @@ public final class PanelBuilder {
         list.addView(sectionTitle(ctx, "调试"));
         LinearLayout debugCard = card(ctx);
         debugCard.addView(toggleRow(ctx, store, "debug_log", "黑白调试", "打开后把采样、探针这类高频日志也写进「日志」页。平时建议关着，否则有效信息会被刷掉；排查问题时再开。", null));
+        debugCard.addView(divider(ctx));
+        debugCard.addView(navRow(ctx, "模块自检", "模块 · 装载回执 · 锚点 · DEX 适配",
+                () -> showSelfCheckPage(ctx, store, host, inHost,
+                        () -> showSettingsMain(ctx, store, inHost, onReopen, host))));
         addTo(list, (View)debugCard);
         list.addView(sectionTitle(ctx, "设备信息"));
         LinearLayout infoCard = card(ctx);
@@ -4402,7 +5161,18 @@ public final class PanelBuilder {
         addTo(list, (View)infoCard);
         list.addView(sectionTitle(ctx, "牛系列"));
         addTo(list, niuSeriesCard(ctx));
-        host.addView(wrapScroll(ctx, (View)list));
+        View settingsRoot = wrapScroll(ctx, (View) list);
+        settingsRoot.setTag("doudi_settings_main");
+        host.addView(settingsRoot);
+        // 换机恢复：本机还没有绑定记录时，按当前登录的抖音号到后台查一次；
+        // 有有效捐赠就自动写回本机并重建设置页（显示「捐赠用户」）。
+        VipManager.syncByUid(ctx, () -> {
+            syncVipToApp(ctx);
+            if (host.getChildCount() > 0
+                    && "doudi_settings_main".equals(host.getChildAt(0).getTag())) {
+                showSettingsMain(ctx, store, inHost, onReopen, host);
+            }
+        });
     }
 
     /** 交流群组 1：Telegram。 */
@@ -4413,6 +5183,14 @@ public final class PanelBuilder {
 
     /** 项目地址：反馈问题、看更新都从这儿进。 */
     private static final String GITHUB_URL = "https://github.com/huangJUN6666/douniu";
+
+    /**
+     * 两张收款二维码里编的收款链接（从 {@code vip_wx_qr.png} / {@code vip_ali_qr.png} 解码得到）。
+     * 二维码图换了要同步改这里，否则点链接打开的会是旧收款码。
+     */
+    private static final String PAY_LINK_WX =
+            "wxp://f2f1kgqIfu_4l8Vv3gBk5wdixJLezsQUTJSjk4fgYU3Pupy-8OOorUywUabCkBd_D_dB";
+    private static final String PAY_LINK_ALI = "https://qr.alipay.com/fkx11307t9mwypz5goprxb0";
 
     /**
      * 交流群卡片：放在主页「设备信息」下方。
@@ -4570,6 +5348,595 @@ public final class PanelBuilder {
      *
      * <p>缩略图在列表里太小扫不动，所以不在卡片里直接铺二维码。
      */
+    /* ------------------------------------------------------------ 捐赠 / VIP */
+
+    /** 支付方式：0 微信、1 支付宝（只记在当前进程里，切页后保持一致）。 */
+    private static volatile int sDonatePay = 0;
+    /** 提交 / 查询请求进行中，防连点。 */
+    private static volatile boolean sDonateBusy = false;
+
+    /**
+     * 把当前 VIP 状态同步给模块 App（→ 远程 prefs）。
+     * 极速版 / 火山版 / 精选 / 红果四个宿主没有捐赠时不显示抖牛入口，靠的就是这份状态。
+     */
+    public static void syncVipToApp(Context ctx) {
+        try {
+            final boolean vip = VipManager.isVip(ctx);
+            final String uid = VipManager.boundUid();
+            final String order = VipManager.savedOrder();
+            final String status = VipManager.savedStatus();
+            final long expire = VipManager.expiryAt();
+            Intent it = new Intent(com.doudi.module.hook.HostGate.ACTION_VIP_SYNC);
+            it.setPackage("com.doudi.module");
+            it.putExtra(com.doudi.module.hook.HostGate.EXTRA_VIP_OK, vip);
+            it.putExtra(com.doudi.module.hook.HostGate.EXTRA_VIP_UID, uid);
+            it.putExtra(com.doudi.module.hook.HostGate.EXTRA_VIP_ORDER, order);
+            it.putExtra(com.doudi.module.hook.HostGate.EXTRA_VIP_STATUS, status);
+            it.putExtra(com.doudi.module.hook.HostGate.EXTRA_VIP_REASON, VipManager.savedReason());
+            it.putExtra(com.doudi.module.hook.HostGate.EXTRA_VIP_NICK, VipManager.boundNickname());
+            it.putExtra(com.doudi.module.hook.HostGate.EXTRA_VIP_EXPIRE, expire);
+            it.putExtra(com.doudi.module.hook.HostGate.EXTRA_VIP_PLAN, VipManager.vipPlan());
+            it.putExtra(com.doudi.module.hook.HostGate.EXTRA_VIP_DAYS, (int) VipManager.vipDays());
+            final String tokenStr = VipManager.token();
+            it.putExtra(com.doudi.module.hook.HostGate.EXTRA_VIP_TOKEN, tokenStr);
+            // 签名：模块 App 只接受带合法签名的「撤销」广播，防止第三方 App 伪造 vip=false 清掉 VIP
+            it.putExtra(com.doudi.module.hook.HostGate.EXTRA_VIP_SIGN,
+                    VipManager.syncSignHost(vip, uid, order, status, expire));
+            // 开通同步的设备签名：模块 App 要验「令牌绑定这台设备 + 宿主确实持有设备私钥」，
+            // 别的设备拿别人的令牌发广播混不进来。
+            if (vip && VipManager.isMainHost()) {
+                String devPub = VipManager.devicePublic();
+                String devSign = devPub.isEmpty() ? "" : VipManager.signWithDevice(
+                        VipManager.syncDeviceMessage(true, uid, tokenStr, devPub));
+                it.putExtra(com.doudi.module.hook.HostGate.EXTRA_VIP_DEV_PUB, devPub);
+                it.putExtra(com.doudi.module.hook.HostGate.EXTRA_VIP_DEV_SIGN, devSign);
+            }
+            it.addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES);
+            ctx.sendBroadcast(it);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 首页 / 设置页的「捐赠与 VIP」入口卡片。 */
+    private static View vipCard(Context ctx, Store store) {
+        syncVipToApp(ctx);
+        // 首页卡片也顺手触发一次换机恢复（本机无绑定记录 + 该抖音号后台有有效捐赠时自动生效）
+        VipManager.syncByUid(ctx, null);
+        LinearLayout card = card(ctx);
+        LinearLayout row = new LinearLayout(ctx);
+        row.setOrientation(0);
+        row.setGravity(16);
+        row.setPadding(0, dp(ctx, 15.0f), 0, dp(ctx, 15.0f));
+
+        TextView name = new TextView(ctx);
+        name.setText("捐赠开启全部功能");
+        name.setTextSize(2, 16.0f);
+        name.setTextColor(TEXT);
+        name.setTypeface(medium());
+        row.addView(name, new LinearLayout.LayoutParams(0, -2, 1.0f));
+
+        TextView desc = new TextView(ctx);
+        desc.setText(VipManager.statusSummary(ctx) + " \u203a");
+        desc.setTextSize(2, 13.0f);
+        desc.setTextColor(VipManager.isVip(ctx) ? GREEN : ACCENT);
+        desc.setTypeface(medium());
+        desc.setMaxWidth(dp(ctx, 200.0f));
+        row.addView(desc);
+
+        row.setClickable(false);
+        name.setClickable(false);
+        desc.setClickable(false);
+        card.setClickable(true);
+        card.setOnClickListener(v -> showDonateDialog(ctx, store));
+        card.addView(row);
+        return card;
+    }
+
+    /** 全屏 Dialog 打开的捐赠页（首页卡片用；面板本身可能就在 Dialog 里，嵌套 Dialog 没问题）。 */
+    private static void showDonateDialog(final Context ctx, final Store store) {
+        final Dialog dialog = new Dialog(ctx, android.R.style.Theme_DeviceDefault_Light_NoActionBar);
+        final FrameLayout container = new FrameLayout(ctx);
+        container.setBackgroundColor(BG);
+        final Runnable[] refreshRef = new Runnable[1];
+        refreshRef[0] = () -> {
+            container.removeAllViews();
+            ScrollView scroll = new ScrollView(ctx);
+            scroll.setFillViewport(true);
+            scroll.setBackgroundColor(BG);
+            View content = buildDonateContent(ctx, store, () -> refreshRef[0].run(), dialog::dismiss);
+            scroll.addView(content, new ViewGroup.LayoutParams(-1, -2));
+            container.addView(scroll, new FrameLayout.LayoutParams(-1, -1));
+        };
+        refreshRef[0].run();
+        dialog.setContentView(container);
+
+        // 待审核时在页面可见期间每 6 秒查一次；通过 / 拒绝后立刻刷新
+        final Handler poll = new Handler(Looper.getMainLooper());
+        final Runnable[] tick = new Runnable[1];
+        tick[0] = () -> {
+            if (!dialog.isShowing()) {
+                return;
+            }
+            if ("pending".equals(VipManager.savedStatus())) {
+                VipManager.syncIfPending(ctx, (ok, data, error) -> {
+                    if (!dialog.isShowing() || !ok || data == null) {
+                        return;
+                    }
+                    String st = data.optString("status", "");
+                    if ("approved".equals(st) || "rejected".equals(st)) {
+                        refreshRef[0].run();
+                    }
+                });
+            }
+            poll.postDelayed(tick[0], 6000L);
+        };
+        dialog.setOnDismissListener(d -> poll.removeCallbacks(tick[0]));
+        dialog.show();
+        Window window = dialog.getWindow();
+        if (window != null) {
+            window.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+            window.setBackgroundDrawable(new ColorDrawable(BG));
+            window.setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+        }
+        poll.postDelayed(tick[0], 4000L);
+    }
+
+    /** 设置页里原地切换的捐赠 / VIP 页面。 */
+    private static void showDonatePage(final Context ctx, final Store store, final FrameLayout host,
+                                       final boolean inHost, final Runnable back) {
+        host.removeAllViews();
+        final Runnable refresh = () -> showDonatePage(ctx, store, host, inHost, back);
+        LinearLayout list = column(ctx);
+        TextView backRow = new TextView(ctx);
+        backRow.setText("\u2039 设置");
+        backRow.setTextSize(2, 14.0f);
+        backRow.setTextColor(ACCENT);
+        backRow.setPadding(dp(ctx, 20.0f), dp(ctx, 12.0f), dp(ctx, 20.0f), dp(ctx, 4.0f));
+        backRow.setOnClickListener(v -> {
+            if (back != null) {
+                back.run();
+            }
+        });
+        list.addView(backRow);
+        list.addView(buildDonateContent(ctx, store, refresh, null));
+        host.addView(wrapScroll(ctx, list));
+        // 进入页面时如果还有待审核订单，自动查一次
+        if ("pending".equals(VipManager.savedStatus())) {
+            VipManager.syncIfPending(ctx, (ok, data, error) -> {
+                if (!ok || data == null) {
+                    return;
+                }
+                String st = data.optString("status", "");
+                if ("approved".equals(st) || "rejected".equals(st)) {
+                    refresh.run();
+                }
+            });
+        }
+    }
+
+    /** 带颜色的「标签 - 值」行，值太长会换行，不挤掉标签。 */
+    private static View vipInfoRow(Context ctx, String title, String value, int valueColor) {
+        LinearLayout row = new LinearLayout(ctx);
+        row.setOrientation(0);
+        row.setGravity(16);
+        row.setPadding(0, dp(ctx, 14.0f), 0, dp(ctx, 14.0f));
+        TextView name = new TextView(ctx);
+        name.setText(title);
+        name.setTextSize(2, 14.0f);
+        name.setTextColor(SUB);
+        row.addView(name, new LinearLayout.LayoutParams(0, -2, 1.0f));
+        TextView desc = new TextView(ctx);
+        desc.setText(value);
+        desc.setTextSize(2, 13.0f);
+        desc.setTextColor(valueColor);
+        desc.setTypeface(medium());
+        desc.setMaxWidth(dp(ctx, 230.0f));
+        row.addView(desc);
+        return row;
+    }
+
+    /** 支付方式切换胶囊。 */
+    private static TextView payTab(Context ctx, String text, boolean selected, Runnable onClick) {
+        TextView tab = new TextView(ctx);
+        tab.setText(text);
+        tab.setTextSize(2, 14.0f);
+        tab.setGravity(17);
+        tab.setTypeface(medium());
+        stylePayTab(ctx, tab, selected);
+        tab.setPadding(dp(ctx, 6.0f), dp(ctx, 10.0f), dp(ctx, 6.0f), dp(ctx, 10.0f));
+        tab.setClickable(true);
+        tab.setOnClickListener(v -> onClick.run());
+        return tab;
+    }
+
+    /** 刷新支付方式胶囊的选中样式（切换时原地更新，不重建整页，避免清掉输入框里已填内容）。 */
+    private static void stylePayTab(Context ctx, TextView tab, boolean selected) {
+        tab.setTextColor(selected ? -1 : TEXT);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius((float) dp(ctx, 12.0f));
+        if (selected) {
+            bg.setColor(ACCENT);
+        } else {
+            bg.setColor(cardColor());
+            bg.setStroke(Math.max(1, dp(ctx, 1.0f)), STROKE);
+        }
+        tab.setBackground(bg);
+    }
+
+    /**
+     * 捐赠页主体：VIP 状态 → 收款码（微信 / 支付宝）→ 订单号提交 / 查询。
+     *
+     * @param refresh 重新构建自己（切换支付方式、提交完成、审核状态变化后调用）
+     * @param onClose 非空时右上角显示「关闭」（Dialog 模式用）
+     */
+    private static View buildDonateContent(final Context ctx, final Store store,
+                                           final Runnable refresh, final Runnable onClose) {
+        LinearLayout list = column(ctx);
+        list.setPadding(0, 0, 0, dp(ctx, 24.0f));
+        // 换机恢复：本机没有绑定记录时按当前抖音号查一次，查到后刷新本页
+        VipManager.syncByUid(ctx, refresh);
+
+        LinearLayout titleRow = new LinearLayout(ctx);
+        titleRow.setOrientation(0);
+        titleRow.setGravity(16);
+        titleRow.setPadding(dp(ctx, 20.0f), dp(ctx, 14.0f), dp(ctx, 20.0f), 0);
+        TextView title = new TextView(ctx);
+        title.setText("捐赠开启全部功能");
+        title.setTextSize(2, 22.0f);
+        title.setTextColor(TEXT);
+        title.setTypeface(medium());
+        titleRow.addView(title, new LinearLayout.LayoutParams(0, -2, 1.0f));
+        if (onClose != null) {
+            TextView close = new TextView(ctx);
+            close.setText("关闭");
+            close.setTextSize(2, 14.0f);
+            close.setTextColor(SUB);
+            close.setPadding(dp(ctx, 12.0f), dp(ctx, 6.0f), 0, dp(ctx, 6.0f));
+            close.setClickable(true);
+            close.setOnClickListener(v -> onClose.run());
+            titleRow.addView(close);
+        }
+        list.addView(titleRow);
+
+        TextView hint = new TextView(ctx);
+        hint.setText("捐赠后开启抖牛全部功能，永久绑定抖音号");
+        hint.setTextSize(2, 12.0f);
+        hint.setTextColor(SUB);
+        hint.setLineSpacing((float) dp(ctx, 2.0f), 1.0f);
+        hint.setPadding(dp(ctx, 20.0f), dp(ctx, 6.0f), dp(ctx, 20.0f), dp(ctx, 8.0f));
+        list.addView(hint);
+
+        syncVipToApp(ctx);
+        // 1) 当前状态
+        VipManager.Account account = VipManager.currentAccount(ctx);
+        boolean vip = VipManager.isVip(ctx);
+        LinearLayout statusCard = card(ctx);
+        statusCard.addView(vipInfoRow(ctx, "当前账号",
+                account == null ? "未读取到（请在宿主内打开面板）"
+                        : account.nickname + "（" + account.uid + "）",
+                account == null ? SELFCHECK_BAD : TEXT));
+        statusCard.addView(divider(ctx));
+        String stateText;
+        int stateColor;
+        if (vip) {
+            boolean extraHost = !com.doudi.module.DouDiModule.PKG_DOUYIN
+                    .equals(com.doudi.module.DouDiModule.hostPackage());
+            String bound = VipManager.boundUid();
+            if (extraHost && !bound.isEmpty()) {
+                // 其他 APP（极速版 / 火山版 / 精选 / 红果）：显示绑定的抖音号
+                stateText = "已捐赠绑定抖音号：" + bound;
+            } else {
+                stateText = VipManager.isPermanent() ? "已捐赠（永久）" : "已捐赠";
+            }
+            stateColor = GREEN;
+        } else if (account != null && !VipManager.boundUid().isEmpty()
+                && !VipManager.boundUid().equals(account.uid)) {
+            // 其他宿主（红果是独立账号体系）：当前应用账号与绑定的抖音号不同，
+            // 不写「已绑定其他抖音号」（像报错），按已捐赠展示：已捐赠绑定抖音号：xxx
+            stateText = "已捐赠绑定抖音号：" + VipManager.boundUid();
+            stateColor = GREEN;
+        } else if ("pending".equals(VipManager.savedStatus())) {
+            stateText = "订单待审核";
+            stateColor = ACCENT;
+        } else if ("rejected".equals(VipManager.savedStatus())) {
+            String reason = VipManager.savedReason();
+            stateText = "上次订单未通过" + (reason.isEmpty() ? "" : "：" + reason);
+            stateColor = SELFCHECK_BAD;
+        } else {
+            stateText = "未开通";
+            stateColor = SUB;
+        }
+        statusCard.addView(vipInfoRow(ctx, "捐赠状态", stateText, stateColor));
+
+        String savedOrder = VipManager.savedOrder();
+        // 状态卡始终显示「已填订单号」；已捐赠只是不再把订单号回填到输入框
+        if (!savedOrder.isEmpty()) {
+            statusCard.addView(divider(ctx));
+            statusCard.addView(vipInfoRow(ctx, "已填订单号", savedOrder, TEXT));
+        }
+        addTo(list, statusCard);
+
+        // 1.5) 全部功能解锁提示：所有宿主都要显示（不再只限抖音主宿主，也不加「其他应用」小标题）。
+        //     两层阻断：① 作用域里 5 个应用都由模块固定、用户改不了勾选；
+        //     ② 未捐赠时另外 4 个应用里不显示抖牛入口（HostGate 拦掉）。
+        {
+            LinearLayout unlockCard = card(ctx);
+            TextView unlockText = new TextView(ctx);
+            unlockText.setTextSize(2, 13.0f);
+            unlockText.setLineSpacing((float) dp(ctx, 2.0f), 1.0f);
+            unlockText.setTextColor(vip ? GREEN : SUB);
+            unlockText.setText((vip
+                    ? "已解锁全部功能，极速版、火山版、精选版、红果入口已解锁，重启应用即可看到。"
+                    : "极速版、火山版、精选、红果：未捐赠时这些应用里不显示抖牛入口，"
+                    + "捐赠开启全部功能后自动解锁。"));
+            unlockText.setPadding(dp(ctx, 2.0f), dp(ctx, 12.0f), dp(ctx, 2.0f), dp(ctx, 12.0f));
+            unlockCard.addView(unlockText, new LinearLayout.LayoutParams(-1, -2));
+            addTo(list, unlockCard, dp(ctx, 20.0f));
+        }
+
+        // 2) 收款码
+        list.addView(sectionTitle(ctx, "扫码捐赠"));
+        LinearLayout payCard = card(ctx);
+        // 扫码区和下方「填写订单号」共用同一个支付方式状态 sDonatePay（0 微信 / 1 支付宝，始终有一个选中）。
+        // 两处胶囊互相同步：先建好扫码区，订单区的胶囊建完后再把刷新动作填进 syncPayUi。
+        final Runnable[] syncPayUi = new Runnable[1];
+        LinearLayout tabs = new LinearLayout(ctx);
+        tabs.setOrientation(0);
+        TextView wxTab = payTab(ctx, "微信支付", sDonatePay == 0, () -> {
+            if (sDonatePay != 0) {
+                sDonatePay = 0;
+                if (syncPayUi[0] != null) {
+                    syncPayUi[0].run();
+                }
+            }
+        });
+        LinearLayout.LayoutParams wxLp = new LinearLayout.LayoutParams(0, -2, 1.0f);
+        tabs.addView(wxTab, wxLp);
+        TextView aliTab = payTab(ctx, "支付宝", sDonatePay == 1, () -> {
+            if (sDonatePay != 1) {
+                sDonatePay = 1;
+                if (syncPayUi[0] != null) {
+                    syncPayUi[0].run();
+                }
+            }
+        });
+        LinearLayout.LayoutParams aliLp = new LinearLayout.LayoutParams(0, -2, 1.0f);
+        aliLp.leftMargin = dp(ctx, 10.0f);
+        tabs.addView(aliTab, aliLp);
+        LinearLayout.LayoutParams tabsLp = new LinearLayout.LayoutParams(-1, -2);
+        tabsLp.topMargin = dp(ctx, 10.0f);
+        tabsLp.bottomMargin = dp(ctx, 4.0f);
+        payCard.addView(tabs, tabsLp);
+
+        String qrName = sDonatePay == 1 ? "vip_ali_qr" : "vip_wx_qr";
+        Drawable qr = moduleDrawable(ctx, qrName);
+        final ImageView qrImg;
+        final TextView missingQr;
+        if (qr != null) {
+            ImageView img = new ImageView(ctx);
+            img.setScaleType(ImageView.ScaleType.FIT_CENTER);
+            img.setImageDrawable(qr);
+            GradientDrawable white = new GradientDrawable();
+            white.setColor(0xFFFFFFFF);
+            white.setCornerRadius((float) dp(ctx, 14.0f));
+            img.setBackground(white);
+            img.setPadding(dp(ctx, 10.0f), dp(ctx, 10.0f), dp(ctx, 10.0f), dp(ctx, 10.0f));
+            img.setOnClickListener(v -> openPayLink(ctx, sDonatePay == 1));
+            LinearLayout.LayoutParams imgLp = new LinearLayout.LayoutParams(dp(ctx, 236.0f), dp(ctx, 236.0f));
+            imgLp.gravity = Gravity.CENTER_HORIZONTAL;
+            imgLp.topMargin = dp(ctx, 8.0f);
+            imgLp.bottomMargin = dp(ctx, 6.0f);
+            payCard.addView(img, imgLp);
+            qrImg = img;
+            missingQr = null;
+        } else {
+            TextView missing = new TextView(ctx);
+            missing.setText("收款码资源没打进包里（" + qrName + "）");
+            missing.setTextSize(2, 13.0f);
+            missing.setTextColor(SELFCHECK_BAD);
+            missing.setGravity(Gravity.CENTER);
+            missing.setPadding(0, dp(ctx, 24.0f), 0, dp(ctx, 24.0f));
+            payCard.addView(missing);
+            qrImg = null;
+            missingQr = missing;
+        }
+        // 二维码下方可点击链接：点一下直接打开对应收款链接（微信 wxp:// / 支付宝 https://qr.alipay.com）
+        final TextView payLink = new TextView(ctx);
+        payLink.setText(sDonatePay == 1 ? "点此打开支付宝收款链接 ›" : "点此打开微信收款链接 ›");
+        payLink.setTextSize(2, 13.0f);
+        payLink.setTextColor(ACCENT);
+        payLink.setGravity(Gravity.CENTER);
+        payLink.setPadding(0, dp(ctx, 2.0f), 0, dp(ctx, 6.0f));
+        payLink.getPaint().setFlags(payLink.getPaintFlags() | Paint.UNDERLINE_TEXT_FLAG);
+        payLink.setOnClickListener(v -> openPayLink(ctx, sDonatePay == 1));
+        payCard.addView(payLink);
+
+        TextView payTip = new TextView(ctx);
+        payTip.setText(sDonatePay == 1
+                ? "支付宝扫一扫 · 付款后复制账单里的订单号 / 交易单号"
+                : "微信扫一扫 · 付款后复制账单里的交易单号");
+        payTip.setTextSize(2, 12.0f);
+        payTip.setTextColor(SUB);
+        payTip.setGravity(Gravity.CENTER);
+        payTip.setPadding(0, dp(ctx, 4.0f), 0, dp(ctx, 12.0f));
+        payCard.addView(payTip);
+        addTo(list, payCard);
+
+        // 3) 订单号
+        list.addView(sectionTitle(ctx, "填写订单号"));
+        LinearLayout form = card(ctx);
+
+        // 付款方式（微信 / 支付宝，默认微信，二选一始终有一项选中）
+        TextView payLabel = new TextView(ctx);
+        payLabel.setText("付款方式");
+        payLabel.setTextSize(2, 12.0f);
+        payLabel.setTextColor(SUB);
+        payLabel.setPadding(dp(ctx, 4.0f), dp(ctx, 10.0f), dp(ctx, 4.0f), dp(ctx, 6.0f));
+        form.addView(payLabel);
+        LinearLayout payRow = new LinearLayout(ctx);
+        payRow.setOrientation(0);
+        final TextView orderWx = payTab(ctx, "微信支付", sDonatePay == 0, () -> {
+            if (sDonatePay != 0) {
+                sDonatePay = 0;
+                if (syncPayUi[0] != null) {
+                    syncPayUi[0].run();
+                }
+            }
+        });
+        LinearLayout.LayoutParams orderWxLp = new LinearLayout.LayoutParams(0, -2, 1.0f);
+        payRow.addView(orderWx, orderWxLp);
+        final TextView orderAli = payTab(ctx, "支付宝", sDonatePay == 1, () -> {
+            if (sDonatePay != 1) {
+                sDonatePay = 1;
+                if (syncPayUi[0] != null) {
+                    syncPayUi[0].run();
+                }
+            }
+        });
+        LinearLayout.LayoutParams orderAliLp = new LinearLayout.LayoutParams(0, -2, 1.0f);
+        orderAliLp.leftMargin = dp(ctx, 10.0f);
+        payRow.addView(orderAli, orderAliLp);
+        LinearLayout.LayoutParams orderPayLp = new LinearLayout.LayoutParams(-1, -2);
+        orderPayLp.bottomMargin = dp(ctx, 4.0f);
+        form.addView(payRow, orderPayLp);
+
+        final TextView orderWxRef = orderWx;
+        final TextView orderAliRef = orderAli;
+        syncPayUi[0] = () -> {
+            boolean ali = sDonatePay == 1;
+            stylePayTab(ctx, wxTab, !ali);
+            stylePayTab(ctx, aliTab, ali);
+            stylePayTab(ctx, orderWxRef, !ali);
+            stylePayTab(ctx, orderAliRef, ali);
+            if (qrImg != null) {
+                Drawable d = moduleDrawable(ctx, ali ? "vip_ali_qr" : "vip_wx_qr");
+                if (d != null) {
+                    qrImg.setImageDrawable(d);
+                }
+            }
+            if (missingQr != null) {
+                missingQr.setText("收款码资源没打进包里（" + (ali ? "vip_ali_qr" : "vip_wx_qr") + "）");
+            }
+            payLink.setText(ali ? "点此打开支付宝收款链接 ›" : "点此打开微信收款链接 ›");
+            payTip.setText(ali
+                    ? "支付宝扫一扫 · 付款后复制账单里的订单号 / 交易单号"
+                    : "微信扫一扫 · 付款后复制账单里的交易单号");
+        };
+
+        final EditText input = new EditText(ctx);
+        input.setHint("粘贴付款账单里的订单号");
+        input.setHintTextColor(HINT);
+        input.setTextColor(TEXT);
+        input.setTextSize(2, 15.0f);
+        input.setSingleLine(true);
+        input.setPadding(dp(ctx, 4.0f), dp(ctx, 14.0f), dp(ctx, 4.0f), dp(ctx, 10.0f));
+        if (!vip && !savedOrder.isEmpty()) {
+            input.setText(savedOrder);
+        }
+        form.addView(input, new LinearLayout.LayoutParams(-1, -2));
+
+        LinearLayout btnRow = new LinearLayout(ctx);
+        btnRow.setOrientation(0);
+        btnRow.setPadding(0, dp(ctx, 2.0f), 0, dp(ctx, 8.0f));
+        final TextView submit = actionButton(ctx, "提交订单号", true);
+        LinearLayout.LayoutParams submitLp = new LinearLayout.LayoutParams(0, -2, 1.0f);
+        btnRow.addView(submit, submitLp);
+        final TextView check = actionButton(ctx, "查询状态", false);
+        LinearLayout.LayoutParams checkLp = new LinearLayout.LayoutParams(0, -2, 1.0f);
+        checkLp.leftMargin = dp(ctx, 10.0f);
+        btnRow.addView(check, checkLp);
+        form.addView(btnRow);
+
+        submit.setOnClickListener(v -> {
+            // 红果是独立账号体系（红果号 != 抖音号）：在红果里提交会把订单绑到红果号上，
+            // 抖音主宿主又不认这个绑定，造成一边通过、一边显示「绑定其他抖音号」的分裂状态。
+            if (DouDiModule.isHongguo()) {
+                Toast.makeText(ctx, "请到抖音里填写订单号（红果号不能绑定）", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            String raw = input.getText().toString();
+            if (VipManager.cleanOrder(raw).isEmpty()) {
+                Toast.makeText(ctx, "请先填写付款订单号", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            if (!VipManager.validOrder(VipManager.cleanOrder(raw))) {
+                Toast.makeText(ctx, "订单号格式不对（6~64 位字母、数字、下划线或横线）", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            if (sDonateBusy) {
+                return;
+            }
+            sDonateBusy = true;
+            submit.setAlpha(0.5f);
+            VipManager.apply(ctx, raw, sDonatePay == 1 ? "ali" : "wx", (ok, data, error) -> {
+                sDonateBusy = false;
+                if (ok) {
+                    String st = data == null ? "pending" : data.optString("status", "pending");
+                    Toast.makeText(ctx, "approved".equals(st) ? "捐赠已生效（永久）" : "已提交，等待审核",
+                            Toast.LENGTH_SHORT).show();
+                } else {
+                    Toast.makeText(ctx, error == null || error.isEmpty() ? "提交失败" : error,
+                            Toast.LENGTH_SHORT).show();
+                }
+                if (refresh != null) {
+                    refresh.run();
+                }
+            });
+        });
+        check.setOnClickListener(v -> {
+            String raw = input.getText().toString();
+            if (VipManager.cleanOrder(raw).isEmpty()) {
+                Toast.makeText(ctx, "请先填写付款订单号", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            if (sDonateBusy) {
+                return;
+            }
+            sDonateBusy = true;
+            check.setAlpha(0.5f);
+            VipManager.queryStatus(ctx, raw, (ok, data, error) -> {
+                sDonateBusy = false;
+                if (ok && data != null) {
+                    String st = data.optString("status", "");
+                    String msg;
+                    if ("approved".equals(st)) {
+                        msg = "捐赠已生效（永久）";
+                    } else if ("pending".equals(st)) {
+                        msg = "还在审核中，请稍后再查";
+                    } else if ("rejected".equals(st)) {
+                        String reason = data.optString("rejectReason", "");
+                        msg = "审核未通过" + (reason.isEmpty() ? "" : "：" + reason);
+                    } else if ("other".equals(st)) {
+                        msg = "该订单号已绑定其他抖音号";
+                    } else if ("unknown".equals(st)) {
+                        msg = "后台没查到这笔订单，请核对订单号";
+                    } else {
+                        msg = "状态：" + st;
+                    }
+                    Toast.makeText(ctx, msg, Toast.LENGTH_LONG).show();
+                } else {
+                    Toast.makeText(ctx, error == null || error.isEmpty() ? "查询失败" : error,
+                            Toast.LENGTH_SHORT).show();
+                }
+                if (refresh != null) {
+                    refresh.run();
+                }
+            });
+        });
+        addTo(list, form);
+
+        TextView foot = new TextView(ctx);
+        foot.setText("说明：提交订单后两小时内核对完毕，审核通过后绑定当前"
+                + (DouDiModule.isHongguo() ? "红果号" : "抖音号")
+                + "并永久有效。");
+        foot.setTextSize(2, 12.0f);
+        foot.setTextColor(SUB);
+        foot.setLineSpacing((float) dp(ctx, 2.0f), 1.0f);
+        foot.setPadding(dp(ctx, 20.0f), dp(ctx, 12.0f), dp(ctx, 20.0f), 0);
+        list.addView(foot);
+        return list;
+    }
+
     private static View rewardCard(Context ctx) {
         LinearLayout card = card(ctx);
         LinearLayout row = new LinearLayout(ctx);
@@ -4678,6 +6045,120 @@ public final class PanelBuilder {
         Toast.makeText((Context)ctx,
                 (CharSequence)("没有可打开链接的应用，请手动访问 " + TG_GROUP_URL),
                 (int)1).show();
+    }
+
+    /**
+     * 打开收款入口。
+     *
+     * <p>支付宝：https://qr.alipay.com/… 交给系统处理。
+     *
+     * <p>微信：{@code wxp://} 收款码链接微信不允许第三方 App 直接拉起收银台
+     * （官方只给白名单里的厂商扫一扫开放），所以不再指望直接跳付款页，改成：
+     * 把收款码存到相册（Pictures/抖牛收款码.png）→ 尝试拉起微信扫一扫
+     * {@code weixin://dl/scan}，不行就打开微信首页 → 提示从相册选收款码付款。
+     */
+    private static void openPayLink(Context ctx, boolean ali) {
+        if (!ali) {
+            openWechatPay(ctx);
+            return;
+        }
+        final String url = PAY_LINK_ALI;
+        Logs.add("点开收款链接 " + url);
+        Intent web = new Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url));
+        web.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        try {
+            ctx.startActivity(web);
+            return;
+        } catch (Throwable first) {
+            Logs.add("打开收款链接失败：" + first.getClass().getSimpleName()
+                    + " " + first.getMessage());
+        }
+        Toast.makeText(ctx, "没有可打开链接的应用，请用支付宝扫一扫上方收款码", Toast.LENGTH_LONG).show();
+    }
+
+    /** 微信收款：保存收款码到相册 + 拉起微信扫一扫（或微信首页）。 */
+    private static void openWechatPay(Context ctx) {
+        Logs.add("打开微信收款：保存收款码到相册并拉起微信");
+        final boolean saved = saveQrToAlbum(ctx, "vip_wx_qr", "抖牛收款码");
+        boolean launched = false;
+        try {
+            Intent scan = new Intent(Intent.ACTION_VIEW, android.net.Uri.parse("weixin://dl/scan"));
+            scan.setPackage("com.tencent.mm");
+            scan.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            if (scan.resolveActivity(ctx.getPackageManager()) != null) {
+                ctx.startActivity(scan);
+                launched = true;
+            }
+        } catch (Throwable t) {
+            Logs.add("weixin://dl/scan 打不开：" + t.getClass().getSimpleName());
+        }
+        if (!launched) {
+            try {
+                Intent wx = ctx.getPackageManager().getLaunchIntentForPackage("com.tencent.mm");
+                if (wx != null) {
+                    wx.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    ctx.startActivity(wx);
+                    launched = true;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        String msg;
+        if (!launched) {
+            msg = "未安装微信，请用另一部手机扫描上方收款码";
+        } else if (saved) {
+            msg = "收款码已存到相册：微信「扫一扫」→ 右上角相册 → 选「抖牛收款码」付款";
+        } else {
+            msg = "请用微信「扫一扫」扫描上方收款码付款";
+        }
+        Toast.makeText(ctx, msg, Toast.LENGTH_LONG).show();
+    }
+
+    /** 把收款码图片存到系统相册，返回是否成功。 */
+    private static boolean saveQrToAlbum(Context ctx, String resName, String displayName) {
+        try {
+            Drawable d = moduleDrawable(ctx, resName);
+            if (d == null) {
+                return false;
+            }
+            Bitmap bmp;
+            if (d instanceof BitmapDrawable && ((BitmapDrawable) d).getBitmap() != null) {
+                bmp = ((BitmapDrawable) d).getBitmap();
+            } else {
+                int w = Math.max(1, d.getIntrinsicWidth());
+                int h = Math.max(1, d.getIntrinsicHeight());
+                bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+                Canvas c = new Canvas(bmp);
+                d.setBounds(0, 0, w, h);
+                d.draw(c);
+            }
+            ContentValues v = new ContentValues();
+            v.put(MediaStore.Images.Media.DISPLAY_NAME, displayName + ".png");
+            v.put(MediaStore.Images.Media.MIME_TYPE, "image/png");
+            if (Build.VERSION.SDK_INT >= 29) {
+                v.put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/抖牛");
+                v.put(MediaStore.Images.Media.IS_PENDING, 1);
+            }
+            ContentResolver cr = ctx.getContentResolver();
+            android.net.Uri uri = cr.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, v);
+            if (uri == null) {
+                return false;
+            }
+            try (java.io.OutputStream os = cr.openOutputStream(uri)) {
+                if (os == null || !bmp.compress(Bitmap.CompressFormat.PNG, 100, os)) {
+                    return false;
+                }
+            }
+            if (Build.VERSION.SDK_INT >= 29) {
+                ContentValues done = new ContentValues();
+                done.put(MediaStore.Images.Media.IS_PENDING, 0);
+                cr.update(uri, done, null, null);
+            }
+            return true;
+        } catch (Throwable t) {
+            Logs.add("保存收款码失败：" + t.getClass().getSimpleName() + " " + t.getMessage());
+            return false;
+        }
     }
 
     /** 牛系列五个模块：名称、模块包名、头像资源名。包名为空表示还没上架。 */
@@ -4849,33 +6330,23 @@ public final class PanelBuilder {
         sub.setPadding(0, dp(ctx, 4.0f), 0, 0);
         text.addView((View)sub);
         row.addView((View)text, (ViewGroup.LayoutParams)new LinearLayout.LayoutParams(0, -2, 1.0f));
+        // 账号卡片右上角胶囊：显示用户身份 —— 未捐赠「普通用户」，捐赠后「捐赠用户」。
+        // 版本号仍在首页「版本」与关于页里看。
+        boolean vipUser = VipManager.isVip(ctx);
         TextView version = new TextView(ctx);
-        // 有新版时这个胶囊变橙、显示新版本号并带个 ↑，点了直接去 GitHub。
-        // 浅色主题下青色对比度不够，用橙红更跳。
-        String latest = Config.latestVersion();
-        boolean hasUpdate = !latest.isEmpty()
-                && compareVersion(latest, "v" + moduleVersion(ctx)) > 0;
-        if (hasUpdate) {
-            version.setText((CharSequence) (latest + " \u2191"));
-            version.setTextColor(0xFFFFFFFF);
-            version.setTypeface(medium());
-            GradientDrawable pillNew = new GradientDrawable();
-            pillNew.setCornerRadius((float) dp(ctx, 20.0f));
-            pillNew.setColor(0xFFFF7A45);
-            version.setBackground((Drawable) pillNew);
+        version.setText((CharSequence) (vipUser ? "捐赠用户" : "普通用户"));
+        version.setTypeface(medium());
+        GradientDrawable rolePill = new GradientDrawable();
+        rolePill.setCornerRadius((float) dp(ctx, 20.0f));
+        if (vipUser) {
+            version.setTextColor(GREEN);
+            rolePill.setColor(blend(GREEN, cardColor(), darkTheme ? 0.24f : 0.12f));
         } else {
-            version.setText((CharSequence) ("v" + moduleVersion(ctx)));
-            version.setTextColor(PILL_TEXT);
-            version.setTypeface(medium());
-            GradientDrawable pill = new GradientDrawable();
-            pill.setCornerRadius((float) dp(ctx, 20.0f));
-            pill.setColor(PILL_BG);
-            version.setBackground((Drawable) pill);
+            version.setTextColor(SUB);
+            rolePill.setColor(PILL_BG);
         }
+        version.setBackground((Drawable) rolePill);
         version.setPadding(dp(ctx, 12.0f), dp(ctx, 5.0f), dp(ctx, 12.0f), dp(ctx, 5.0f));
-        // 不管有没有新版，点这个胶囊都去 GitHub
-        version.setClickable(true);
-        version.setOnClickListener(v -> openGithub(ctx));
         row.addView((View)version);
         card.addView((View)row);
         return card;
@@ -5229,6 +6700,244 @@ public final class PanelBuilder {
             row.addView((View)cell, (ViewGroup.LayoutParams)new LinearLayout.LayoutParams(0, -2, 1.0f));
         }
         holder[0] = sheet(ctx, "主题风格", (View)content, "关闭", null, null, null);
+    }
+
+    /* ---------------------------------------------------------- 抖音主题（宿主界面换肤） */
+
+    private static String dyHex(int color) {
+        return String.format(java.util.Locale.US, "#%06X", color & 0xFFFFFF);
+    }
+
+    private static int dyAlpha(int color, int alpha) {
+        return (color & 0x00FFFFFF) | ((alpha & 0xFF) << 24);
+    }
+
+    private static int dyThemeAccent(Store store) {
+        int c = store.getInt(Config.KEY_DY_THEME_ACCENT, 0xFFFE2C55);
+        if ((c >>> 24) == 0) {
+            c |= 0xFF000000;
+        }
+        return c;
+    }
+
+    private static String dyThemeSummary(Store store) {
+        Theme.Preset p = Theme.byId(store.getString(Config.KEY_DY_THEME_PRESET, "douyin"));
+        return p.name + " " + dyHex(dyThemeAccent(store));
+    }
+
+    private static void dyThemePresetDialog(Context ctx, Store store, Runnable refresh) {
+        LinearLayout content = new LinearLayout(ctx);
+        content.setOrientation(1);
+        content.setPadding(dp(ctx, 16.0f), dp(ctx, 4.0f), dp(ctx, 16.0f), dp(ctx, 4.0f));
+        TextView tip = new TextView(ctx);
+        tip.setText("选一套抖音界面主题：主色决定底栏选中项与强调色文字，底栏底色会自动跟主色混一点。");
+        tip.setTextSize(2, 10.0f);
+        tip.setTextColor(SUB);
+        tip.setLineSpacing(dp(ctx, 3.0f), 1.0f);
+        tip.setPadding(dp(ctx, 4.0f), 0, dp(ctx, 4.0f), dp(ctx, 10.0f));
+        content.addView(tip);
+        String current = Theme.byId(store.getString(Config.KEY_DY_THEME_PRESET, "douyin")).id;
+        Dialog[] holder = new Dialog[1];
+        LinearLayout row = null;
+        for (int i = 0; i < Theme.PRESETS.length; i++) {
+            if (i % 2 == 0) {
+                row = new LinearLayout(ctx);
+                row.setOrientation(0);
+                content.addView(row);
+            }
+            final Theme.Preset preset = Theme.PRESETS[i];
+            boolean active = preset.id.equals(current);
+            LinearLayout cell = new LinearLayout(ctx);
+            cell.setOrientation(1);
+            cell.setPadding(dp(ctx, 4.0f), dp(ctx, 6.0f), dp(ctx, 4.0f), dp(ctx, 8.0f));
+            cell.setClickable(true);
+            FrameLayout preview = new FrameLayout(ctx);
+            GradientDrawable swatch = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
+                    darkTheme ? preset.darkBg : preset.lightBg);
+            swatch.setCornerRadius(dp(ctx, 14.0f));
+            if (active) {
+                swatch.setStroke(dp(ctx, 2.5f), preset.accent);
+            }
+            preview.setBackground(swatch);
+            View mock = new View(ctx);
+            GradientDrawable mockBg = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+                    new int[]{dyAlpha(Theme.blend(darkTheme ? 0xFF111114 : 0xFFF7F7F9, preset.accent,
+                            darkTheme ? 0.22f : 0.10f), 0xE0),
+                            darkTheme ? 0xF0111114 : 0xF0F7F7F9});
+            float rr = dp(ctx, 8.0f);
+            mockBg.setCornerRadii(new float[]{rr, rr, rr, rr, 0f, 0f, 0f, 0f});
+            mockBg.setStroke(Math.max(1, dp(ctx, 1.0f)), dyAlpha(preset.accent, 0x88));
+            mock.setBackground(mockBg);
+            FrameLayout.LayoutParams mockLp = new FrameLayout.LayoutParams(-1, dp(ctx, 20.0f));
+            mockLp.setMargins(dp(ctx, 10.0f), 0, dp(ctx, 10.0f), 0);
+            mockLp.gravity = 80;
+            preview.addView(mock, mockLp);
+            View dot = new View(ctx);
+            GradientDrawable dotBg = new GradientDrawable();
+            dotBg.setShape(1);
+            dotBg.setColor(preset.accent);
+            dot.setBackground(dotBg);
+            FrameLayout.LayoutParams dotLp = new FrameLayout.LayoutParams(dp(ctx, 12.0f), dp(ctx, 12.0f));
+            dotLp.gravity = 8388661;
+            dotLp.setMargins(0, dp(ctx, 8.0f), dp(ctx, 8.0f), 0);
+            preview.addView(dot, dotLp);
+            cell.addView(preview, new LinearLayout.LayoutParams(-1, dp(ctx, 58.0f)));
+            TextView name = new TextView(ctx);
+            name.setText(preset.name + (active ? "  ✓" : ""));
+            name.setTextSize(2, 12.5f);
+            name.setTextColor(active ? preset.accent : TEXT);
+            name.setTypeface(medium());
+            name.setPadding(0, dp(ctx, 7.0f), 0, 0);
+            cell.addView(name);
+            TextView desc = new TextView(ctx);
+            desc.setText(preset.desc);
+            desc.setTextSize(2, 10.5f);
+            desc.setTextColor(SUB);
+            cell.addView(desc);
+            cell.setOnClickListener(v -> {
+                store.putString(Config.KEY_DY_THEME_PRESET, preset.id);
+                store.putInt(Config.KEY_DY_THEME_ACCENT, preset.accent);
+                Logs.add("抖音主题配色 = " + preset.name + " " + dyHex(preset.accent));
+                if (holder[0] != null) {
+                    holder[0].dismiss();
+                }
+                if (refresh != null) {
+                    refresh.run();
+                }
+            });
+            row.addView(cell, new LinearLayout.LayoutParams(0, -2, 1.0f));
+        }
+        holder[0] = sheet(ctx, "主题配色", (View) content, "关闭", null, null, null);
+    }
+
+    /** 抖音主题的效果预览：一个迷你手机 + 视频占位 + 按当前配置渲染的底栏。 */
+    private static View dyThemePreview(Context ctx, Store store) {
+        int accent = dyThemeAccent(store);
+        boolean glass = store.getBoolean(Config.KEY_DY_THEME_GLASS, true);
+        boolean barOn = store.getBoolean(Config.KEY_DY_THEME_BAR, true);
+        boolean tintOn = store.getBoolean(Config.KEY_DY_THEME_TINT, true);
+
+        LinearLayout box = new LinearLayout(ctx);
+        box.setOrientation(1);
+        box.setPadding(0, dp(ctx, 14.0f), 0, dp(ctx, 4.0f));
+
+        TextView caption = new TextView(ctx);
+        caption.setText("实时预览");
+        caption.setTextSize(2, 12.0f);
+        caption.setTextColor(SUB);
+        caption.setPadding(dp(ctx, 2.0f), 0, 0, dp(ctx, 8.0f));
+        box.addView(caption);
+
+        FrameLayout phone = new FrameLayout(ctx);
+        GradientDrawable phoneBg = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
+                new int[]{0xFF0C0C10, 0xFF17171E});
+        phoneBg.setCornerRadius(dp(ctx, 22.0f));
+        phoneBg.setStroke(Math.max(1, dp(ctx, 1.0f)), 0x22FFFFFF);
+        phone.setBackground(phoneBg);
+        phone.setPadding(dp(ctx, 10.0f), dp(ctx, 12.0f), dp(ctx, 10.0f), dp(ctx, 10.0f));
+        box.addView(phone, new LinearLayout.LayoutParams(-1, dp(ctx, 172.0f)));
+
+        View video = new View(ctx);
+        GradientDrawable videoBg = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
+                new int[]{Theme.blend(0xFF1A1A22, accent, 0.34f), 0xFF101014,
+                        Theme.blend(0xFF0E0E12, accent, 0.16f)});
+        videoBg.setCornerRadius(dp(ctx, 14.0f));
+        video.setBackground(videoBg);
+        phone.addView(video, new FrameLayout.LayoutParams(-1, -1));
+
+        // 顶部标签示意：关注（强调色）/ 推荐
+        LinearLayout topTabs = new LinearLayout(ctx);
+        topTabs.setOrientation(0);
+        topTabs.setPadding(dp(ctx, 12.0f), dp(ctx, 8.0f), 0, 0);
+        String[] topNames = {"关注", "推荐"};
+        for (int i = 0; i < topNames.length; i++) {
+            TextView tt = new TextView(ctx);
+            boolean sel = i == 0;
+            tt.setText(topNames[i]);
+            tt.setTextSize(2, 11.0f);
+            tt.setTextColor(sel && tintOn ? accent : (sel ? 0xFFFE2C55 : 0xCCFFFFFF));
+            tt.setTypeface(sel ? medium() : null);
+            if (i > 0) {
+                tt.setPadding(dp(ctx, 12.0f), 0, 0, 0);
+            }
+            topTabs.addView(tt);
+        }
+        FrameLayout.LayoutParams topLp = new FrameLayout.LayoutParams(-2, -2, 48);
+        phone.addView(topTabs, topLp);
+
+        // 右侧操作栏示意
+        LinearLayout side = new LinearLayout(ctx);
+        side.setOrientation(1);
+        side.setGravity(17);
+        for (int i = 0; i < 3; i++) {
+            View s = new View(ctx);
+            GradientDrawable sg = new GradientDrawable();
+            sg.setShape(1);
+            sg.setColor(0x55FFFFFF);
+            s.setBackground(sg);
+            LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(dp(ctx, 16.0f), dp(ctx, 16.0f));
+            slp.bottomMargin = dp(ctx, 10.0f);
+            side.addView(s, slp);
+        }
+        FrameLayout.LayoutParams sideLp = new FrameLayout.LayoutParams(-2, -2, 53);
+        sideLp.setMargins(0, dp(ctx, 44.0f), dp(ctx, 12.0f), 0);
+        phone.addView(side, sideLp);
+
+        // 底部导航：和宿主里同一套配色规则
+        LinearLayout bar = new LinearLayout(ctx);
+        bar.setOrientation(0);
+        bar.setGravity(16);
+        bar.setPadding(dp(ctx, 10.0f), dp(ctx, 9.0f), dp(ctx, 10.0f), dp(ctx, 9.0f));
+        if (barOn) {
+            int surface = 0xFF111114;
+            int topBase = Theme.blend(surface, accent, 0.22f);
+            int top = glass ? dyAlpha(topBase, 0xD9) : topBase;
+            int bottom = glass ? dyAlpha(surface, 0xEB) : surface;
+            GradientDrawable barBg = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+                    new int[]{top, bottom});
+            float r = dp(ctx, 14.0f);
+            barBg.setCornerRadii(new float[]{r, r, r, r, 0f, 0f, 0f, 0f});
+            barBg.setStroke(Math.max(1, dp(ctx, 1.0f)), dyAlpha(accent, 0x66));
+            bar.setBackground(barBg);
+        } else {
+            GradientDrawable plain = new GradientDrawable();
+            plain.setColor(0xF2111114);
+            plain.setCornerRadius(dp(ctx, 12.0f));
+            bar.setBackground(plain);
+        }
+        String[] tabs = {"首页", "朋友", "消息", "我"};
+        int[] tabIcons = {0, 41, 21, 18};
+        for (int i = 0; i < tabs.length; i++) {
+            boolean sel = i == 0;
+            // 底栏换肤关着时，选中项保持抖音原来的品牌红（强调色只扫页面文字、不碰底栏）。
+            int color = !barOn ? (sel ? 0xFFFE2C55 : 0xFF8A8A93) : (sel ? accent : 0xFF8A8A93);
+            LinearLayout item = new LinearLayout(ctx);
+            item.setOrientation(1);
+            item.setGravity(17);
+            ImageView icon = new ImageView(ctx);
+            icon.setImageDrawable(new IconDrawable(tabIcons[i], color));
+            LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(dp(ctx, 16.0f), dp(ctx, 16.0f));
+            ilp.bottomMargin = dp(ctx, 3.0f);
+            item.addView(icon, ilp);
+            TextView label = new TextView(ctx);
+            label.setText(tabs[i]);
+            label.setTextSize(2, 9.5f);
+            label.setTextColor(color);
+            label.setGravity(17);
+            item.addView(label);
+            bar.addView(item, new LinearLayout.LayoutParams(0, -2, 1.0f));
+        }
+        FrameLayout.LayoutParams barLp = new FrameLayout.LayoutParams(-1, -2, 80);
+        phone.addView(bar, barLp);
+
+        TextView foot = new TextView(ctx);
+        foot.setText("主题色 " + dyHex(accent) + " · 底栏 " + (barOn ? (glass ? "毛玻璃" : "实色") : "原样")
+                + " · 强调色 " + (tintOn ? "已替换" : "原样"));
+        foot.setTextSize(2, 11.0f);
+        foot.setTextColor(SUB);
+        foot.setPadding(dp(ctx, 2.0f), dp(ctx, 8.0f), dp(ctx, 2.0f), 0);
+        box.addView(foot);
+        return box;
     }
 
     private static View themeModeRow(Context ctx, Store store, Runnable onReopen) {
@@ -5819,6 +7528,645 @@ public final class PanelBuilder {
         }
     }
 
+    // ------------------------------------------------------------------
+    // 模块自检页（对照 W牛 / WCX：模块自检 + DEX 适配 + 一键修复）
+    // ------------------------------------------------------------------
+
+    private static final int SELFCHECK_BAD = 0xFFE5484D;
+
+    private static View selfCheckPill(Context ctx, String text, int color) {
+        TextView pill = new TextView(ctx);
+        pill.setText((CharSequence)text);
+        pill.setTextSize(2, 11.0f);
+        pill.setTextColor(color);
+        pill.setTypeface(medium());
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius((float)dp(ctx, 20.0f));
+        bg.setColor(blend(color, cardColor(), darkTheme ? 0.24f : 0.12f));
+        pill.setBackground((Drawable)bg);
+        pill.setPadding(dp(ctx, 9.0f), dp(ctx, 4.0f), dp(ctx, 9.0f), dp(ctx, 4.0f));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
+        lp.rightMargin = dp(ctx, 6.0f);
+        pill.setLayoutParams((ViewGroup.LayoutParams)lp);
+        return pill;
+    }
+
+    private static View selfCheckStat(Context ctx, String value, String label, int color) {
+        LinearLayout cell = new LinearLayout(ctx);
+        cell.setOrientation(1);
+        cell.setGravity(17);
+        TextView v = new TextView(ctx);
+        v.setText((CharSequence)value);
+        v.setTextSize(2, 19.0f);
+        v.setTextColor(color);
+        v.setTypeface(medium());
+        cell.addView((View)v);
+        TextView l = new TextView(ctx);
+        l.setText((CharSequence)label);
+        l.setTextSize(2, 11.0f);
+        l.setTextColor(SUB);
+        l.setPadding(0, dp(ctx, 3.0f), 0, 0);
+        cell.addView((View)l);
+        return cell;
+    }
+
+    private static View selfCheckItemRow(Context ctx, SelfCheck.Item it, Runnable onAction) {
+        LinearLayout row = new LinearLayout(ctx);
+        row.setOrientation(0);
+        row.setGravity(16);
+        row.setPadding(0, dp(ctx, 11.0f), 0, dp(ctx, 11.0f));
+        int color = it.hint ? 0xFFE0A030 : (it.ok ? GREEN : SELFCHECK_BAD);
+        TextView badge = new TextView(ctx);
+        badge.setText((CharSequence)(it.hint ? "i" : (it.ok ? "\u2713" : "!")));
+        badge.setTextSize(2, 12.0f);
+        badge.setTextColor(-1);
+        badge.setGravity(17);
+        badge.setTypeface(medium());
+        GradientDrawable circle = new GradientDrawable();
+        circle.setShape(1);
+        circle.setColor(blend(color, cardColor(), darkTheme ? 0.85f : 0.9f));
+        badge.setBackground((Drawable)circle);
+        row.addView((View)badge, (ViewGroup.LayoutParams)new LinearLayout.LayoutParams(dp(ctx, 22.0f), dp(ctx, 22.0f)));
+
+        LinearLayout texts = new LinearLayout(ctx);
+        texts.setOrientation(1);
+        TextView name = new TextView(ctx);
+        String label = it.label;
+        if (!it.hint && !it.ok && it.fixable) {
+            label = label + "  \u00b7 可修复";
+        } else if (it.hint) {
+            label = label + "  \u00b7 提示";
+        }
+        name.setText((CharSequence)label);
+        name.setTextSize(2, 14.0f);
+        name.setTextColor(it.hint ? SUB : TEXT);
+        name.setTypeface(medium());
+        texts.addView((View)name);
+        if (it.detail != null && !it.detail.isEmpty()) {
+            TextView detail = new TextView(ctx);
+            detail.setText((CharSequence)it.detail);
+            detail.setTextSize(2, 12.0f);
+            detail.setTextColor(SUB);
+            detail.setLineSpacing((float)dp(ctx, 2.0f), 1.0f);
+            detail.setPadding(0, dp(ctx, 3.0f), 0, 0);
+            texts.addView((View)detail);
+        }
+        if ((!it.ok || it.hint) && it.advice != null && !it.advice.isEmpty()) {
+            TextView advice = new TextView(ctx);
+            advice.setText((CharSequence)("建议：" + it.advice));
+            advice.setTextSize(2, 12.0f);
+            advice.setTextColor(it.hint ? SUB : (it.fixable ? ACCENT : 0xFFFF7A45));
+            advice.setLineSpacing((float)dp(ctx, 2.0f), 1.0f);
+            advice.setPadding(0, dp(ctx, 4.0f), 0, 0);
+            texts.addView((View)advice);
+        }
+        row.addView((View)texts, (ViewGroup.LayoutParams)new LinearLayout.LayoutParams(0, -2, 1.0f));
+        if (it.action != null && onAction != null) {
+            TextView act = new TextView(ctx);
+            act.setText((CharSequence)"重启");
+            act.setTextSize(2, 12.0f);
+            act.setTextColor(ACCENT);
+            act.setTypeface(medium());
+            act.setPadding(dp(ctx, 10.0f), dp(ctx, 5.0f), dp(ctx, 10.0f), dp(ctx, 5.0f));
+            GradientDrawable ab = new GradientDrawable();
+            ab.setCornerRadius(dp(ctx, 14.0f));
+            ab.setColor(0);
+            ab.setStroke(dp(ctx, 1.0f), ACCENT);
+            act.setBackground((Drawable)ab);
+            act.setOnClickListener(v -> onAction.run());
+            LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(-2, -2);
+            alp.leftMargin = dp(ctx, 6.0f);
+            row.addView((View)act, (ViewGroup.LayoutParams)alp);
+        }
+        return row;
+    }
+
+    /** 导出报告到宿主自己的外部 files 目录（无需存储权限），失败返回空串。 */
+    private static String exportSelfCheckReport(Context ctx, String text) {
+        if (text == null || text.isEmpty()) {
+            return "";
+        }
+        try {
+            String name = "doudi-selfcheck-"
+                    + new java.text.SimpleDateFormat("MMdd-HHmmss", java.util.Locale.US)
+                    .format(new java.util.Date()) + ".txt";
+            File dir = ctx.getExternalFilesDir(null);
+            if (dir == null) {
+                dir = ctx.getFilesDir();
+            }
+            if (dir == null) {
+                return "";
+            }
+            if (!dir.exists()) {
+                dir.mkdirs();
+            }
+            File f = new File(dir, name);
+            java.io.FileWriter w = new java.io.FileWriter(f, false);
+            try {
+                w.write(text);
+            } finally {
+                w.close();
+            }
+            return f.getAbsolutePath();
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    private static void appendSelfCheckReport(Context ctx, LinearLayout list, SelfCheck.Report r,
+                                              boolean inHost, final Runnable afterRun) {
+        LinearLayout overview = card(ctx);
+        LinearLayout pills = new LinearLayout(ctx);
+        pills.setOrientation(0);
+        pills.setPadding(0, dp(ctx, 12.0f), 0, 0);
+        pills.addView(selfCheckPill(ctx, "模块自检", ACCENT));
+        pills.addView(selfCheckPill(ctx, "运行回执", 0xFFE0A030));
+        pills.addView(selfCheckPill(ctx, "DEX 适配", GREEN));
+        overview.addView((View)pills);
+
+        boolean ok = r.healthy();
+        TextView title = new TextView(ctx);
+        title.setText((CharSequence)(ok ? "全部通过" : "发现 " + r.failCount() + " 项异常"));
+        title.setTextSize(2, 20.0f);
+        title.setTextColor(ok ? GREEN : SELFCHECK_BAD);
+        title.setTypeface(medium());
+        title.setPadding(0, dp(ctx, 10.0f), 0, 0);
+        overview.addView((View)title);
+
+        TextView sub = new TextView(ctx);
+        sub.setText((CharSequence)("模块 v" + moduleVersion(ctx) + " \u00b7 " + hostVersion(ctx)
+                + " \u00b7 " + SelfCheck.fmtTime(r.time)));
+        sub.setTextSize(2, 12.0f);
+        sub.setTextColor(SUB);
+        sub.setPadding(0, dp(ctx, 4.0f), 0, dp(ctx, 6.0f));
+        overview.addView((View)sub);
+        overview.addView(hairline(ctx, DIVIDER));
+
+        LinearLayout stats = new LinearLayout(ctx);
+        stats.setOrientation(0);
+        stats.setPadding(0, dp(ctx, 8.0f), 0, dp(ctx, 8.0f));
+        stats.addView(selfCheckStat(ctx, SelfCheck.fmtDuration(r.durationMs), "耗时", ACCENT), (ViewGroup.LayoutParams)weighted(ctx));
+        stats.addView(selfCheckStat(ctx, r.passed + "/" + r.total, "通过", GREEN), (ViewGroup.LayoutParams)weighted(ctx));
+        stats.addView(selfCheckStat(ctx, String.valueOf(r.fixable), "可修复", r.fixable > 0 ? ACCENT : SUB), (ViewGroup.LayoutParams)weighted(ctx));
+        stats.addView(selfCheckStat(ctx, String.valueOf(r.needAdapt), "需适配", r.needAdapt > 0 ? SELFCHECK_BAD : SUB), (ViewGroup.LayoutParams)weighted(ctx));
+        overview.addView((View)stats);
+
+        if (r.hints > 0) {
+            TextView hintLine = new TextView(ctx);
+            hintLine.setText((CharSequence)("另有 " + r.hints + " 条提示（开关未开 / 尚未命中 / 信息类），不计入异常"));
+            hintLine.setTextSize(2, 11.5f);
+            hintLine.setTextColor(SUB);
+            hintLine.setPadding(0, 0, 0, dp(ctx, 6.0f));
+            overview.addView((View)hintLine);
+        }
+
+        String note = SelfCheck.repairNote();
+        if (note != null && !note.isEmpty()) {
+            overview.addView(hairline(ctx, DIVIDER));
+            TextView n = new TextView(ctx);
+            n.setText((CharSequence)("修复记录：" + note));
+            n.setTextSize(2, 12.0f);
+            n.setTextColor(ACCENT);
+            n.setLineSpacing((float)dp(ctx, 2.0f), 1.0f);
+            n.setPadding(0, dp(ctx, 8.0f), 0, dp(ctx, 10.0f));
+            overview.addView((View)n);
+        }
+        String savedNote = SelfCheck.savedRepairNote();
+        if (savedNote != null && !savedNote.isEmpty()
+                && (note == null || !note.equals(savedNote))) {
+            TextView sn = new TextView(ctx);
+            sn.setText((CharSequence)("上次修复：" + savedNote));
+            sn.setTextSize(2, 11.5f);
+            sn.setTextColor(SUB);
+            sn.setLineSpacing((float)dp(ctx, 2.0f), 1.0f);
+            sn.setPadding(0, dp(ctx, 8.0f), 0, dp(ctx, 10.0f));
+            overview.addView((View)sn);
+        }
+        addTo(list, (View)overview, dp(ctx, 4.0f));
+
+        for (String sec : SelfCheck.SECTIONS) {
+            List<SelfCheck.Item> group = new ArrayList<>();
+            for (SelfCheck.Item it : r.items) {
+                if (sec.equals(it.section)) {
+                    group.add(it);
+                }
+            }
+            if (group.isEmpty()) {
+                continue;
+            }
+            list.addView(sectionTitle(ctx, sec));
+            LinearLayout box = card(ctx);
+            for (int i = 0; i < group.size(); ++i) {
+                if (i > 0) {
+                    box.addView(divider(ctx));
+                }
+                final SelfCheck.Item item = group.get(i);
+                Runnable onAction = null;
+                if (item.action != null) {
+                    onAction = () -> {
+                        try {
+                            item.action.run();
+                        } catch (Throwable ignored) {
+                        }
+                        Toast.makeText(ctx,
+                                (CharSequence)("已重启「" + item.label + "」，稍后自动复检…"),
+                                Toast.LENGTH_SHORT).show();
+                        if (afterRun != null) {
+                            Handler h = new Handler(Looper.getMainLooper());
+                            h.postDelayed(() -> {
+                                if (!SelfCheck.running()) {
+                                    SelfCheck.runAsync(ctx, false, afterRun);
+                                }
+                            }, 2200L);
+                        }
+                    };
+                }
+                box.addView(selfCheckItemRow(ctx, item, onAction));
+            }
+            addTo(list, (View)box, dp(ctx, 0.0f));
+        }
+    }
+
+    /**
+     * 模块自检页：进入即自动在后台跑一轮；顶部「重新检测」「一键修复」，
+     * 报告结构 = 总览卡（胶囊/状态/时间/四格统计/修复记录）+ 六个分区的明细卡。
+     */
+    private static void showSelfCheckPage(final Context ctx, final Store store, final FrameLayout host,
+                                          final boolean inHost, final Runnable back) {
+        host.removeAllViews();
+        final Handler main = new Handler(Looper.getMainLooper());
+        final Runnable[] refresh = new Runnable[1];
+        refresh[0] = () -> showSelfCheckPage(ctx, store, host, inHost, back);
+        final Runnable afterRun = () -> main.post(refresh[0]);
+
+        LinearLayout list = column(ctx);
+        TextView backRow = new TextView(ctx);
+        backRow.setText((CharSequence)"\u2039 设置");
+        backRow.setTextSize(2, 14.0f);
+        backRow.setTextColor(ACCENT);
+        backRow.setPadding(dp(ctx, 20.0f), dp(ctx, 12.0f), dp(ctx, 20.0f), dp(ctx, 4.0f));
+        backRow.setOnClickListener(v -> {
+            if (back != null) {
+                back.run();
+            }
+        });
+        list.addView((View)backRow);
+
+        LinearLayout titleRow = new LinearLayout(ctx);
+        titleRow.setOrientation(0);
+        titleRow.setGravity(16);
+        titleRow.setPadding(dp(ctx, 20.0f), dp(ctx, 8.0f), dp(ctx, 20.0f), 0);
+        TextView title = new TextView(ctx);
+        title.setText((CharSequence)"模块自检");
+        title.setTextSize(2, 22.0f);
+        title.setTextColor(TEXT);
+        title.setTypeface(medium());
+        titleRow.addView((View)title, (ViewGroup.LayoutParams)new LinearLayout.LayoutParams(0, -2, 1.0f));
+        SelfCheck.Report current = SelfCheck.last();
+        if (SelfCheck.running()) {
+            TextView run = new TextView(ctx);
+            run.setText((CharSequence)"检测中…");
+            run.setTextSize(2, 12.0f);
+            run.setTextColor(ACCENT);
+            titleRow.addView((View)run);
+        } else if (current != null) {
+            TextView state = new TextView(ctx);
+            boolean ok = current.healthy();
+            state.setText((CharSequence)(ok ? "通过" : current.failCount() + " 项异常"));
+            state.setTextSize(2, 12.0f);
+            state.setTextColor(ok ? GREEN : SELFCHECK_BAD);
+            state.setTypeface(medium());
+            titleRow.addView((View)state);
+        }
+        list.addView((View)titleRow);
+
+        // 首次进入自动跑一轮（放到后面，等按钮挂好再触发也没关系，runAsync 回调会整页重建）
+        if (current == null && !SelfCheck.running()) {
+            SelfCheck.runAsync(ctx, false, afterRun);
+            current = SelfCheck.last();
+        }
+
+        LinearLayout actions = new LinearLayout(ctx);
+        actions.setOrientation(0);
+        TextView rescan = actionButton(ctx, "重新检测", false);
+        rescan.setOnClickListener(v -> {
+            if (SelfCheck.running()) {
+                Toast.makeText(ctx, (CharSequence)"正在检测，请稍候", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            SelfCheck.runAsync(ctx, false, afterRun);
+            refresh[0].run();
+        });
+        TextView repair = actionButton(ctx, "一键修复", true);
+        final boolean canFix = current != null && current.fixable > 0 && !SelfCheck.running();
+        if (!canFix) {
+            repair.setAlpha(current == null || SelfCheck.running() ? 0.45f : 0.35f);
+        }
+        repair.setOnClickListener(v -> {
+            if (SelfCheck.running()) {
+                Toast.makeText(ctx, (CharSequence)"正在检测，请稍候", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            SelfCheck.Report r = SelfCheck.last();
+            if (r == null || r.fixable <= 0) {
+                Toast.makeText(ctx, (CharSequence)"没有可原地修复的失败项", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            SelfCheck.runAsync(ctx, true, afterRun);
+            refresh[0].run();
+        });
+        LinearLayout.LayoutParams btnLp = new LinearLayout.LayoutParams(0, -2, 1.0f);
+        btnLp.setMargins(dp(ctx, 4.0f), 0, dp(ctx, 4.0f), 0);
+        actions.addView((View)rescan, (ViewGroup.LayoutParams)btnLp);
+        actions.addView((View)repair, (ViewGroup.LayoutParams)btnLp);
+        addTo(list, (View)actions, dp(ctx, 6.0f));
+
+        // 报告复制 / 导出：报告里带 ✅ / ❌ / ⚠️ 前缀，可直接发给开发者
+        final SelfCheck.Report shown = current;
+        LinearLayout tools = new LinearLayout(ctx);
+        tools.setOrientation(0);
+        TextView copyBtn = actionButton(ctx, "复制报告", false);
+        copyBtn.setOnClickListener(v -> {
+            String text = shown != null ? SelfCheck.reportText(shown) : SelfCheck.savedText();
+            if (text == null || text.isEmpty()) {
+                Toast.makeText(ctx, (CharSequence)"还没有可复制的报告", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            try {
+                ClipboardManager cm = (ClipboardManager) ctx.getSystemService(Context.CLIPBOARD_SERVICE);
+                if (cm == null) {
+                    Toast.makeText(ctx, (CharSequence)"剪贴板不可用", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                cm.setPrimaryClip(ClipData.newPlainText("抖牛自检报告", text));
+                Toast.makeText(ctx, (CharSequence)"自检报告已复制到剪贴板", Toast.LENGTH_SHORT).show();
+            } catch (Throwable t) {
+                Toast.makeText(ctx, (CharSequence)("复制失败：" + t.getClass().getSimpleName()),
+                        Toast.LENGTH_SHORT).show();
+            }
+        });
+        TextView exportBtn = actionButton(ctx, "导出 TXT", false);
+        exportBtn.setOnClickListener(v -> {
+            String text = shown != null ? SelfCheck.reportText(shown) : SelfCheck.savedText();
+            if (text == null || text.isEmpty()) {
+                Toast.makeText(ctx, (CharSequence)"还没有可导出的报告", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            String path = exportSelfCheckReport(ctx, text);
+            if (path.isEmpty()) {
+                Toast.makeText(ctx, (CharSequence)"导出失败：目录不可写", Toast.LENGTH_SHORT).show();
+            } else {
+                Toast.makeText(ctx, (CharSequence)("已导出：" + path), Toast.LENGTH_LONG).show();
+            }
+        });
+        LinearLayout.LayoutParams toolLp = new LinearLayout.LayoutParams(0, -2, 1.0f);
+        toolLp.setMargins(dp(ctx, 4.0f), 0, dp(ctx, 4.0f), 0);
+        tools.addView((View)copyBtn, (ViewGroup.LayoutParams)toolLp);
+        tools.addView((View)exportBtn, (ViewGroup.LayoutParams)toolLp);
+        addTo(list, (View)tools, dp(ctx, 4.0f));
+
+        if (current == null) {
+            LinearLayout waitCard = card(ctx);
+            TextView wait = new TextView(ctx);
+            String waitText = SelfCheck.running() ? "正在检测，请稍候…" : "尚未生成报告";
+            String saved = SelfCheck.savedSummary();
+            long savedAt = SelfCheck.savedTime();
+            if (saved != null && !saved.isEmpty() && savedAt > 0) {
+                waitText = waitText + "\n上次自检 " + SelfCheck.fmtTime(savedAt) + "：" + saved;
+            }
+            wait.setText((CharSequence)waitText);
+            wait.setTextSize(2, 13.0f);
+            wait.setTextColor(SUB);
+            wait.setLineSpacing((float)dp(ctx, 3.0f), 1.0f);
+            wait.setPadding(0, dp(ctx, 18.0f), 0, dp(ctx, 18.0f));
+            waitCard.addView((View)wait);
+            addTo(list, (View)waitCard, dp(ctx, 12.0f));
+        } else {
+            appendSelfCheckReport(ctx, list, current, inHost, afterRun);
+        }
+        host.addView(wrapScroll(ctx, (View)list));
+    }
+
+    // ------------------------------------------------------------------
+    // 红果视图：和抖音共用同一套面板皮肤（主页 / 功能 / 日志 / 设置），
+    // 但功能只有红果去广告、沉浸式播放两个，避免把抖音那套入口带进来。
+    // ------------------------------------------------------------------
+
+    private static int hgEnabledCount(Store store) {
+        int count = 0;
+        if (store.getBoolean("hg_adblock", true)) {
+            ++count;
+        }
+        if (store.getBoolean("hg_immersive", false)) {
+            ++count;
+        }
+        return count;
+    }
+
+    private static View hgHomeTab(Context ctx, Store store, boolean inHost) {
+        LinearLayout list = column(ctx);
+        LinearLayout status = heroCard(ctx);
+        LinearLayout statusRow = new LinearLayout(ctx);
+        statusRow.setOrientation(0);
+        statusRow.setGravity(16);
+        FlowingBadge badge = new FlowingBadge(ctx, inHost, -1);
+        LinearLayout.LayoutParams badgeParams = new LinearLayout.LayoutParams(dp(ctx, 46.0f), dp(ctx, 46.0f));
+        badgeParams.rightMargin = dp(ctx, 14.0f);
+        statusRow.addView((View)badge, (ViewGroup.LayoutParams)badgeParams);
+        LinearLayout statusText = new LinearLayout(ctx);
+        statusText.setOrientation(1);
+        TextView statusTitle = new TextView(ctx);
+        statusTitle.setText((CharSequence)(inHost ? "模块已激活" : "模块已安装"));
+        statusTitle.setTextSize(2, 23.0f);
+        statusTitle.setTextColor(-1);
+        statusTitle.setTypeface(medium());
+        statusText.addView((View)statusTitle);
+        TextView statusSub = new TextView(ctx);
+        statusSub.setText((CharSequence)(inHost ? "钩子在红果进程内运行中" : "在 Vector 中启用并勾选红果后生效"));
+        statusSub.setTextSize(2, 13.0f);
+        statusSub.setTextColor(-637534209);
+        statusText.addView((View)statusSub);
+        statusRow.addView((View)statusText, (ViewGroup.LayoutParams)new LinearLayout.LayoutParams(0, -2, 1.0f));
+        status.addView((View)statusRow);
+        status.addView(hairline(ctx, 0x33FFFFFF));
+        LinearLayout metaRow = new LinearLayout(ctx);
+        metaRow.setOrientation(0);
+        String latestTag = Config.latestVersion();
+        boolean hasUpdate = !latestTag.isEmpty()
+                && compareVersion(latestTag, "v" + moduleVersion(ctx)) > 0;
+        View verCol = metaColumn(ctx, "版本", "v" + moduleVersion(ctx), -1, -1275068417,
+                hasUpdate ? "有更新" : "最新版",
+                hasUpdate ? 0xFFFFE08A : 0xE6FFFFFF);
+        verCol.setClickable(true);
+        verCol.setOnClickListener(v -> openGithub(ctx));
+        metaRow.addView(verCol, (ViewGroup.LayoutParams)weighted(ctx));
+        metaRow.addView(metaColumn(ctx, "构建时间", com.doudi.module.BuildConfig.BUILD_TIME, -1, -1275068417),
+                (ViewGroup.LayoutParams)weighted(ctx));
+        status.addView((View)metaRow);
+        addTo(list, (View)status, dp(ctx, 12.0f));
+        LinearLayout stats = new LinearLayout(ctx);
+        stats.setOrientation(0);
+        int enabled = hgEnabledCount(store);
+        stats.addView(statCard(ctx, String.valueOf(enabled), "已启用", -15550614),
+                (ViewGroup.LayoutParams)weighted(ctx));
+        stats.addView(statCard(ctx, "2", "全部功能", ACCENT), (ViewGroup.LayoutParams)weighted(ctx));
+        stats.addView(statCard(ctx, "1", "分类", ACCENT2), (ViewGroup.LayoutParams)weighted(ctx));
+        addTo(list, (View)stats, dp(ctx, 14.0f));
+        list.addView(sectionTitle(ctx, "设备信息"));
+        LinearLayout infoCard = card(ctx);
+        infoCard.addView(infoRow(ctx, "红果版本", hostVersion(ctx)));
+        infoCard.addView(divider(ctx));
+        infoCard.addView(infoRow(ctx, "模块版本", moduleVersion(ctx)));
+        infoCard.addView(divider(ctx));
+        infoCard.addView(infoRow(ctx, "Android 版本", Build.VERSION.RELEASE + " (API " + Build.VERSION.SDK_INT + ")"));
+        infoCard.addView(divider(ctx));
+        infoCard.addView(infoRow(ctx, "设备型号", Build.MANUFACTURER + " " + Build.MODEL));
+        infoCard.addView(divider(ctx));
+        infoCard.addView(infoRow(ctx, "运行位置", inHost ? "红果进程内" : "模块 App"));
+        addTo(list, (View)infoCard);
+        list.addView(sectionTitle(ctx, "关于"));
+        addTo(list, githubCard(ctx));
+        addTo(list, groupCard(ctx));
+        addWithTopGap(list, qqGroupCard(ctx), ctx, 8.0f);
+        addTo(list, vipCard(ctx, store));
+        return wrapScroll(ctx, (View)list);
+    }
+
+    private static View hgFeaturesTab(Context ctx, Store store, boolean inHost) {
+        LinearLayout list = column(ctx);
+        list.addView(sectionTitle(ctx, "红果增强"));
+        LinearLayout card = card(ctx);
+        card.addView(toggleRow(ctx, store, "hg_adblock", "红果去广告",
+                "关闭短剧中插、暂停、片尾、推荐流里的广告，并拦掉广告落地页", null));
+        card.addView(divider(ctx));
+        card.addView(toggleRow(ctx, store, "hg_immersive", "沉浸式播放",
+                "播放短剧时隐藏状态栏和播放页多余控件，画面铺满全屏", null));
+        addTo(list, (View)card);
+        TextView tip = new TextView(ctx);
+        tip.setText((CharSequence)"开关改动保存后立即生效。去广告默认开启；沉浸式播放默认关闭，按需打开。");
+        tip.setTextSize(2, 12.0f);
+        tip.setTextColor(SUB);
+        tip.setPadding(dp(ctx, 4.0f), dp(ctx, 14.0f), dp(ctx, 4.0f), 0);
+        list.addView((View)tip);
+        return wrapScroll(ctx, (View)list);
+    }
+
+    private static View hgSettingsTab(Context ctx, Store store, boolean inHost, Runnable onReopen) {
+        FrameLayout host = new FrameLayout(ctx);
+        showHgSettingsMain(ctx, store, inHost, onReopen, host);
+        return host;
+    }
+
+    private static View hgUserCard(Context ctx) {
+        com.doudi.module.hook.HongguoUser.Info info = null;
+        try {
+            info = com.doudi.module.hook.HongguoUser.get(ctx.getClassLoader());
+        } catch (Throwable ignored) {
+        }
+        String nickname = info != null && info.nickname != null && !info.nickname.isEmpty()
+                ? info.nickname : "未读取到账号";
+        String account = info != null && info.account != null && !info.account.isEmpty()
+                ? "红果号 " + info.account : "未读取到红果号";
+        LinearLayout card = card(ctx);
+        LinearLayout row = new LinearLayout(ctx);
+        row.setOrientation(0);
+        row.setGravity(16);
+        row.setPadding(0, dp(ctx, 8.0f), 0, dp(ctx, 8.0f));
+        row.addView(avatarView(ctx, info == null ? null : info.avatar));
+        LinearLayout text = new LinearLayout(ctx);
+        text.setOrientation(1);
+        text.setPadding(dp(ctx, 12.0f), 0, dp(ctx, 8.0f), 0);
+        TextView name = new TextView(ctx);
+        name.setText((CharSequence)nickname);
+        name.setTextSize(2, 17.0f);
+        name.setTextColor(TEXT);
+        name.setTypeface(medium());
+        name.setSingleLine(true);
+        name.setEllipsize(TextUtils.TruncateAt.END);
+        text.addView((View)name);
+        TextView sub = new TextView(ctx);
+        sub.setText((CharSequence)account);
+        sub.setTextSize(2, 12.0f);
+        sub.setTextColor(SUB);
+        sub.setSingleLine(true);
+        sub.setEllipsize(TextUtils.TruncateAt.END);
+        sub.setPadding(0, dp(ctx, 4.0f), 0, 0);
+        text.addView((View)sub);
+        row.addView((View)text, (ViewGroup.LayoutParams)new LinearLayout.LayoutParams(0, -2, 1.0f));
+        TextView version = new TextView(ctx);
+        String latest = Config.latestVersion();
+        boolean hasUpdate = !latest.isEmpty()
+                && compareVersion(latest, "v" + moduleVersion(ctx)) > 0;
+        if (hasUpdate) {
+            version.setText((CharSequence)(latest + " \u2191"));
+            version.setTextColor(0xFFFFFFFF);
+            version.setTypeface(medium());
+            GradientDrawable pillNew = new GradientDrawable();
+            pillNew.setCornerRadius((float)dp(ctx, 20.0f));
+            pillNew.setColor(0xFFFF7A45);
+            version.setBackground((Drawable)pillNew);
+        } else {
+            version.setText((CharSequence)("v" + moduleVersion(ctx)));
+            version.setTextColor(PILL_TEXT);
+            version.setTypeface(medium());
+            GradientDrawable pill = new GradientDrawable();
+            pill.setCornerRadius((float)dp(ctx, 20.0f));
+            pill.setColor(PILL_BG);
+            version.setBackground((Drawable)pill);
+        }
+        version.setTextSize(2, 11.0f);
+        version.setSingleLine(true);
+        version.setPadding(dp(ctx, 9.0f), dp(ctx, 4.0f), dp(ctx, 9.0f), dp(ctx, 4.0f));
+        version.setClickable(true);
+        version.setOnClickListener(v -> openGithub(ctx));
+        row.addView((View)version);
+        card.addView((View)row);
+        return card;
+    }
+
+    private static void showHgSettingsMain(Context ctx, Store store, boolean inHost,
+                                           Runnable onReopen, FrameLayout host) {
+        host.removeAllViews();
+        LinearLayout list = column(ctx);
+        addTo(list, hgUserCard(ctx), dp(ctx, 0.0f));
+        list.addView(sectionTitle(ctx, "界面"));
+        LinearLayout uiCard = card(ctx);
+        uiCard.addView(themePresetRow(ctx, store, onReopen));
+        uiCard.addView(divider(ctx));
+        uiCard.addView(themeModeRow(ctx, store, onReopen));
+        uiCard.addView(divider(ctx));
+        uiCard.addView(accentRow(ctx, store, onReopen));
+        uiCard.addView(divider(ctx));
+        uiCard.addView(bgRow(ctx, store, onReopen));
+        addTo(list, (View)uiCard);
+        list.addView(sectionTitle(ctx, "调试"));
+        LinearLayout debugCard = card(ctx);
+        debugCard.addView(toggleRow(ctx, store, "debug_log", "黑白调试",
+                "打开后把高频诊断日志也写进「日志」页，排查问题时再开。", null));
+        debugCard.addView(divider(ctx));
+        debugCard.addView(navRow(ctx, "模块自检", "红果 · 装载回执 · 锚点 · DEX 适配",
+                () -> showSelfCheckPage(ctx, store, host, inHost,
+                        () -> showHgSettingsMain(ctx, store, inHost, onReopen, host))));
+        addTo(list, (View)debugCard);
+        list.addView(sectionTitle(ctx, "设备信息"));
+        LinearLayout infoCard = card(ctx);
+        infoCard.addView(infoRow(ctx, "红果版本", hostVersion(ctx)));
+        infoCard.addView(divider(ctx));
+        infoCard.addView(infoRow(ctx, "模块版本", moduleVersion(ctx)));
+        infoCard.addView(divider(ctx));
+        infoCard.addView(infoRow(ctx, "Android 版本", Build.VERSION.RELEASE + " (API " + Build.VERSION.SDK_INT + ")"));
+        infoCard.addView(divider(ctx));
+        infoCard.addView(infoRow(ctx, "设备型号", Build.MANUFACTURER + " " + Build.MODEL));
+        infoCard.addView(divider(ctx));
+        infoCard.addView(infoRow(ctx, "系统架构", String.join((CharSequence)", ", SUPPORTED_ABIS())));
+        infoCard.addView(divider(ctx));
+        infoCard.addView(infoRow(ctx, "运行位置", inHost ? "红果进程内" : "模块 App"));
+        addTo(list, (View)infoCard);
+        list.addView(sectionTitle(ctx, "牛系列"));
+        addTo(list, niuSeriesCard(ctx));
+        host.addView(wrapScroll(ctx, (View)list));
+    }
+
     private static String hostVersion(Context ctx) {
         String host = DouDiModule.hostPackage();
         String[] candidates = host != null && DouDiModule.isTarget(host) ? new String[]{host, "com.ss.android.ugc.aweme", "com.ss.android.ugc.aweme.lite"} : new String[]{"com.ss.android.ugc.aweme", "com.ss.android.ugc.aweme.lite"};
@@ -5833,6 +8181,7 @@ public final class PanelBuilder {
     }
 
     private static View tabBar(Context ctx, FrameLayout[] pages, PageRenderer[] renderers, Header header) {
+        String[] hints = DouDiModule.isHongguo() ? HG_TAB_HINTS : TAB_HINTS;
         LinearLayout box = new LinearLayout(ctx);
         box.setOrientation(1);
         box.setBackgroundColor(cardColor());
@@ -5872,7 +8221,7 @@ public final class PanelBuilder {
                     render(pages[index], renderers[index]);
                 }
                 header.title.setText((CharSequence)TABS[index]);
-                header.subtitle.setText((CharSequence)TAB_HINTS[index]);
+                header.subtitle.setText((CharSequence)hints[index]);
                 for (int j = 0; j < pages.length; ++j) {
                     pages[j].setVisibility(j == index ? 0 : 8);
                     icons[j].setColor(j == index ? ACCENT : SUB);
@@ -6276,6 +8625,13 @@ public final class PanelBuilder {
         final android.os.Handler sh = new android.os.Handler(android.os.Looper.getMainLooper());
         for (long delay : new long[]{0L, 60L, 160L, 320L, 600L, 1000L, 1600L}) {
             sh.postDelayed(() -> {
+                // 用户已经点进输入框时什么都不做：clearFocus 会收键盘，
+                // scrollTo(0,0) 会把正在编辑的那一栏甩出屏幕。这两个合起来，
+                // 表现就是「点开自动抢红包，数字改不动、刚输一位键盘就没了」。
+                View focused = topScroll.findFocus();
+                if (focused instanceof EditText) {
+                    return;
+                }
                 topScroll.clearFocus();
                 topScroll.scrollTo(0, 0);
             }, delay);
@@ -6317,6 +8673,9 @@ public final class PanelBuilder {
         if (window != null) {
             window.setBackgroundDrawable((Drawable)new ColorDrawable(0));
             window.setLayout((int)((float)ctx.getResources().getDisplayMetrics().widthPixels * 0.9f), -2);
+            // 键盘弹起时压缩窗口，而不是直接盖住下半屏：
+            // 红包延迟这类参数表下半截就是输入框，不压缩的话键盘正好压在字段上。
+            window.setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
         }
         return dialog;
     }
@@ -6387,7 +8746,8 @@ public final class PanelBuilder {
         BG_LOADING = Collections.synchronizedSet(new HashSet());
         CONFIG_REVISION = new AtomicInteger(1);
         TABS = new String[]{"主页", "功能", "日志", "设置"};
-        TAB_HINTS = new String[]{"状态 · 统计 · 设备信息", "聊天 · 视频 · 余额", "运行记录 · 排查问题", "账号 · 界面 · 调试"};
+        TAB_HINTS = new String[]{"状态 · 统计 · 设备信息", "聊天 · 视频 · 余额 · 主题", "运行记录 · 排查问题", "账号 · 界面 · 调试"};
+        HG_TAB_HINTS = new String[]{"状态 · 统计 · 设备信息", "红果去广告 · 沉浸式播放", "运行记录 · 排查问题", "界面 · 调试 · 设备信息"};
         ACCENTS = new int[]{-119723, -13972993, -13318311, -8758536, -673470, -37990, -16727368, -7434602};
         AI_PROVIDERS = new String[][]{{"deepseek", "DeepSeek", "官方直连，中文稳", "https://api.deepseek.com", "deepseek-chat,deepseek-reasoner"}, {"openai", "OpenAI", "GPT / o 系列", "https://api.openai.com", "gpt-4o-mini,gpt-4o,gpt-4.1,gpt-4.1-mini,o4-mini"}, {"qwen", "通义千问", "阿里云百炼兼容", "https://dashscope.aliyuncs.com/compatible-mode", "qwen-plus,qwen-max,qwen-turbo,qwen3-max"}, {"glm", "智谱 GLM", "open.bigmodel.cn", "https://open.bigmodel.cn/api/paas/v4", "glm-4-plus,glm-4-air,glm-4-flash"}, {"kimi", "Kimi", "Moonshot 长上下文", "https://api.moonshot.cn", "moonshot-v1-8k,moonshot-v1-32k,moonshot-v1-128k"}, {"rh", "RunningHub", "聚合网关，模型自填", "https://llm.runninghub.ai", ""}, {"local", "本地 / 自建", "Ollama · vLLM · one-api", "http://127.0.0.1:11434/v1", "qwen2.5:7b,llama3.1:8b,deepseek-r1:7b"}, {"scnet", "SCNet 临时", "一键填入（预设，不自动生效）", "https://api.scnet.cn/api/llm/v1", "DeepSeek-V4.1-Flash-1017-Event"}, {"custom", "自定义", "手动填地址与模型", "", ""}};
         GRAD_LIGHT = new int[][]{{-1181697, -2233093, -1510659}, {-790273, -1646337, -593153}, {-2836, -6443, -2064}, {-1049869, -2099993, -853002}};
@@ -6686,6 +9046,87 @@ public final class PanelBuilder {
                 canvas.drawLine(10.2f, 6.8f, 10.2f, 10.4f, this.paint);
                 canvas.drawLine(10.2f, 10.4f, 13.4f, 12.0f, this.paint);
                 canvas.drawCircle(17.8f, 17.8f, 2.6f, this.paint);
+            } else if (this.index == 32) {
+                // 定位图钉（水滴外框 + 内圆点）：虚拟定位 / IP 属地定位共用
+                Path pin = new Path();
+                pin.moveTo(12.0f, 21.0f);
+                pin.cubicTo(12.0f, 21.0f, 5.4f, 14.2f, 5.4f, 9.8f);
+                pin.cubicTo(5.4f, 6.0f, 8.2f, 3.2f, 12.0f, 3.2f);
+                pin.cubicTo(15.8f, 3.2f, 18.6f, 6.0f, 18.6f, 9.8f);
+                pin.cubicTo(18.6f, 14.2f, 12.0f, 21.0f, 12.0f, 21.0f);
+                pin.close();
+                canvas.drawPath(pin, this.paint);
+                canvas.drawCircle(12.0f, 9.8f, 2.4f, this.paint);
+            } else if (this.index == 33) {
+                // 其他功能：2x2 四宫格
+                canvas.drawRoundRect(new RectF(3.8f, 3.8f, 10.6f, 10.6f), 2.2f, 2.2f, this.paint);
+                canvas.drawRoundRect(new RectF(13.4f, 3.8f, 20.2f, 10.6f), 2.2f, 2.2f, this.paint);
+                canvas.drawRoundRect(new RectF(3.8f, 13.4f, 10.6f, 20.2f), 2.2f, 2.2f, this.paint);
+                canvas.drawRoundRect(new RectF(13.4f, 13.4f, 20.2f, 20.2f), 2.2f, 2.2f, this.paint);
+            } else if (this.index == 36) {
+                // 火花（自动续火花 / 立即续火花）：火苗外轮廓，顶部尖、底部圆
+                Path flame = new Path();
+                flame.moveTo(12.0f, 2.6f);
+                flame.cubicTo(12.8f, 6.2f, 16.4f, 8.2f, 17.0f, 12.1f);
+                flame.cubicTo(17.6f, 16.2f, 15.1f, 20.4f, 12.0f, 20.4f);
+                flame.cubicTo(8.9f, 20.4f, 6.4f, 16.2f, 7.0f, 12.1f);
+                flame.cubicTo(7.4f, 9.9f, 9.0f, 9.0f, 9.9f, 7.2f);
+                flame.cubicTo(10.3f, 8.8f, 11.0f, 9.8f, 11.9f, 10.6f);
+                flame.cubicTo(11.7f, 8.0f, 11.8f, 5.2f, 12.0f, 2.6f);
+                flame.close();
+                canvas.drawPath(flame, this.paint);
+            } else if (this.index == 34) {
+                // 模块自检：放大镜 + 镜内对勾（检测通过）
+                canvas.drawCircle(10.4f, 10.4f, 6.4f, this.paint);
+                canvas.drawLine(15.2f, 15.2f, 20.2f, 20.2f, this.paint);
+                Path check = new Path();
+                check.moveTo(7.5f, 10.7f);
+                check.lineTo(9.6f, 12.9f);
+                check.lineTo(13.6f, 8.2f);
+                canvas.drawPath(check, this.paint);
+            } else if (this.index == 35) {
+                // 资产伪装：硬币 + ¥ 符号
+                canvas.drawCircle(12.0f, 12.0f, 8.4f, this.paint);
+                canvas.drawLine(9.4f, 7.2f, 12.0f, 10.6f, this.paint);
+                canvas.drawLine(14.6f, 7.2f, 12.0f, 10.6f, this.paint);
+                canvas.drawLine(12.0f, 10.6f, 12.0f, 17.4f, this.paint);
+                canvas.drawLine(9.2f, 12.4f, 14.8f, 12.4f, this.paint);
+                canvas.drawLine(9.2f, 15.0f, 14.8f, 15.0f, this.paint);
+            } else if (this.index == 37) {
+                // 主题配色：三原色圆环交叠
+                canvas.drawCircle(9.0f, 9.6f, 4.3f, this.paint);
+                canvas.drawCircle(15.0f, 9.6f, 4.3f, this.paint);
+                canvas.drawCircle(12.0f, 15.2f, 4.3f, this.paint);
+            } else if (this.index == 38) {
+                // 底栏换肤：手机外框 + 底部导航条
+                canvas.drawRoundRect(new RectF(5.2f, 3.0f, 18.8f, 21.0f), 3.0f, 3.0f, this.paint);
+                canvas.drawLine(6.4f, 15.8f, 17.6f, 15.8f, this.paint);
+                this.paint.setStyle(Paint.Style.FILL);
+                canvas.drawCircle(8.7f, 18.3f, 1.15f, this.paint);
+                canvas.drawCircle(12.0f, 18.3f, 1.15f, this.paint);
+                canvas.drawCircle(15.3f, 18.3f, 1.15f, this.paint);
+            } else if (this.index == 39) {
+                // 底栏毛玻璃：玻璃板 + 斜向高光 + 磨砂颗粒
+                canvas.drawRoundRect(new RectF(4.4f, 4.4f, 19.6f, 19.6f), 3.2f, 3.2f, this.paint);
+                canvas.drawLine(8.2f, 13.6f, 13.6f, 8.2f, this.paint);
+                canvas.drawLine(11.6f, 14.8f, 14.8f, 11.6f, this.paint);
+                this.paint.setStyle(Paint.Style.FILL);
+                canvas.drawCircle(8.4f, 15.8f, 1.0f, this.paint);
+                canvas.drawCircle(12.0f, 16.4f, 1.0f, this.paint);
+                canvas.drawCircle(15.6f, 15.6f, 1.0f, this.paint);
+            } else if (this.index == 40) {
+                // 界面强调色：字母 A + 底部加粗色条
+                canvas.drawLine(8.0f, 16.2f, 12.0f, 6.4f, this.paint);
+                canvas.drawLine(12.0f, 6.4f, 16.0f, 16.2f, this.paint);
+                canvas.drawLine(9.5f, 12.8f, 14.5f, 12.8f, this.paint);
+                this.paint.setStrokeWidth(3.0f);
+                canvas.drawLine(6.2f, 19.6f, 17.8f, 19.6f, this.paint);
+            } else if (this.index == 41) {
+                // 双人（预览底栏「朋友」图标用）
+                canvas.drawCircle(8.6f, 8.6f, 3.2f, this.paint);
+                canvas.drawArc(new RectF(3.0f, 13.4f, 14.2f, 23.8f), 180.0f, 180.0f, false, this.paint);
+                canvas.drawCircle(15.8f, 9.4f, 2.7f, this.paint);
+                canvas.drawArc(new RectF(12.6f, 14.6f, 21.6f, 23.4f), 205.0f, 155.0f, false, this.paint);
             } else {
                 canvas.drawArc(new RectF(4.0f, 4.0f, 20.0f, 20.0f), 40.0f, 280.0f, false, this.paint);
                 Path tip = new Path();
@@ -6880,10 +9321,16 @@ public final class PanelBuilder {
          * <p>面板一打开就往下偏半行、标题被切掉，就是这套机制干的：
          * 列表里某个开关/可点行拿到焦点，ScrollView 立刻把它滚进可视区，
          * 结果整块内容被顶上去。这里直接吃掉，滚动只由用户手指决定。
+         *
+         * <p>但输入框是例外：键盘弹起后可视区变矮，如果不让它滚进来，
+         * 正在编辑的那一栏会被键盘整个盖住，用户看到的就是「点得开、改不了」。
          */
         @Override
         public void requestChildFocus(android.view.View child, android.view.View focused) {
-            // 故意不调用 super
+            if (focused instanceof EditText) {
+                super.requestChildFocus(child, focused);
+            }
+            // 其它控件：故意不调用 super
         }
     }
 

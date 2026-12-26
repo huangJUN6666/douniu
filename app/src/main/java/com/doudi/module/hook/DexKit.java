@@ -34,6 +34,18 @@ public final class DexKit {
     private static volatile DexKitBridge sBridge;
     private static volatile String sPath;
 
+    // ---------- DEX 自检统计（只给自检页看，不影响查询逻辑） ----------
+    /** 创建 bridge 的耗时（ms）；尚未创建为 -1 */
+    private static volatile long sCreateMs = -1L;
+    /** 查询总次数 / 失败次数 */
+    private static volatile long sQueries;
+    private static volatile long sFails;
+    /** 所有查询累计耗时 / 最近一次查询耗时（ms） */
+    private static volatile long sTotalQueryMs;
+    private static volatile long sLastQueryMs = -1L;
+    /** 最近一次查询命中的条数；-1 表示返回类型不是集合 */
+    private static volatile int sLastHits = -1;
+
     private DexKit() {
     }
 
@@ -45,9 +57,11 @@ public final class DexKit {
         }
         synchronized (LOCK) {
             if (sBridge == null) {
+                long t0 = android.os.SystemClock.elapsedRealtime();
                 try {
                     sBridge = DexKitBridge.Companion.create(apkPath);
                     sPath = apkPath;
+                    sCreateMs = android.os.SystemClock.elapsedRealtime() - t0;
                 } catch (Throwable t) {
                     android.util.Log.e("DouDi", "DexKit create 失败", t);
                     return null;
@@ -67,9 +81,26 @@ public final class DexKit {
             return null;
         }
         synchronized (LOCK) {
+            long t0 = android.os.SystemClock.elapsedRealtime();
             try {
-                return query.run(b);
+                T result = query.run(b);
+                long ms = android.os.SystemClock.elapsedRealtime() - t0;
+                sQueries++;
+                sLastQueryMs = ms;
+                sTotalQueryMs += ms;
+                if (result instanceof java.util.Collection) {
+                    sLastHits = ((java.util.Collection<?>) result).size();
+                } else {
+                    sLastHits = -1;
+                }
+                return result;
             } catch (Throwable t) {
+                long ms = android.os.SystemClock.elapsedRealtime() - t0;
+                sQueries++;
+                sFails++;
+                sLastQueryMs = ms;
+                sTotalQueryMs += ms;
+                sLastHits = -1;
                 android.util.Log.e("DouDi", "DexKit 查询失败", t);
                 return null;
             }
@@ -105,5 +136,31 @@ public final class DexKit {
 
     public static String path() {
         return sPath;
+    }
+
+    // ---------- 统计读取（供 diag.SelfCheck 的 DEX 适配分区用） ----------
+
+    public static long createMs() {
+        return sCreateMs;
+    }
+
+    public static long queries() {
+        return sQueries;
+    }
+
+    public static long fails() {
+        return sFails;
+    }
+
+    public static long totalQueryMs() {
+        return sTotalQueryMs;
+    }
+
+    public static long lastQueryMs() {
+        return sLastQueryMs;
+    }
+
+    public static int lastHits() {
+        return sLastHits;
     }
 }

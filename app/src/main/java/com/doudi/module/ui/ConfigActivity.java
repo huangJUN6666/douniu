@@ -80,6 +80,11 @@ public final class ConfigActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        // 授权核心登记：模块 App 进程里用自己的 APK 路径即可加载 libdouniu_core.so
+        try {
+            com.doudi.module.guard.LicenseGuard.prepare(this, getApplicationInfo().sourceDir);
+        } catch (Throwable ignored) {
+        }
         paintSystemBars();
 
         ScrollView scroll = new ScrollView(this);
@@ -95,6 +100,7 @@ public final class ConfigActivity extends Activity {
 
         root.addView(buildHeader(), lp(MP, WC));
         root.addView(buildStatusCard(), top(MP, WC, 18));
+        root.addView(buildGateCard(), top(MP, WC, 12));
         root.addView(buildQuickRow(), top(MP, WC, 12));
         root.addView(sectionTitle("牛系列"), top(MP, WC, 26));
         root.addView(buildNiuSeries(), top(MP, WC, 10));
@@ -114,6 +120,10 @@ public final class ConfigActivity extends Activity {
         setContentView(scroll);
         // 初始状态统一走 applyStatus，避免「首屏按心跳显示已激活、回来后才发现版本不支持」
         applyStatus();
+        applyGate();
+        // 接上框架服务（拿作用域勾选列表的通道），再读一遍最新勾选状态
+        com.doudi.module.ScopeReader.init(this);
+        refreshGate();
         // 更新检查走后台线程，连不上网就保持占位值，不打扰用户
         checkUpdate();
     }
@@ -139,6 +149,8 @@ public final class ConfigActivity extends Activity {
         super.onResume();
         // 抖音那边可能刚发过心跳，回来时把状态刷一遍
         applyStatus();
+        applyGate();
+        refreshGate();
         // 模块一旦在抖音里跑起来，桌面那个入口就没必要留着了
         maybeHideLauncher();
     }
@@ -346,6 +358,193 @@ public final class ConfigActivity extends Activity {
         col.addView(text(label, 12f, SUB, false));
         col.addView(text(value, 16f, valueColor, true), top(MP, WC, 5));
         return col;
+    }
+
+    /* ------------------------------------------------- 勾选校验（君臣关系） */
+
+    /** 勾选校验卡片上的四个宿主格子、右上角胶囊、说明文字。 */
+    private LinearLayout[] gateTiles;
+    private GateBadge[] gateBadges;
+    private TextView[] gateLabels;
+    private GradientDrawable[] gateTileBg;
+    private TextView gatePill;
+    private TextView gateHint;
+
+    /** 已勾选格子的底色 / 描边；未勾选用琥珀色提醒。 */
+    private static final int TILE_OK_BG = 0xFF0F2731;
+    private static final int TILE_OK_LINE = 0xFF1C4B5B;
+    private static final int TILE_MISS_BG = 0xFF2A2214;
+    private static final int TILE_MISS_LINE = 0xFF4A3B1C;
+    private static final int TILE_MISS_TXT = 0xFFD8DEE8;
+
+    /**
+     * 「勾选校验」卡片：抖音 / 抖音极速版 / 抖音精选版 / 红果 四个宿主必须全部勾选，
+     * 抖牛入口才会出现。勾选状态由 {@link com.doudi.module.ScopeReader} 从框架的
+     * 作用域数据库里读出来。
+     */
+    private View buildGateCard() {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(round(CARD, 20));
+        card.setPadding(dp(18), dp(16), dp(18), dp(16));
+
+        LinearLayout titleRow = row();
+        titleRow.setGravity(Gravity.CENTER_VERTICAL);
+        titleRow.addView(text("勾选校验", 13f, SUB, false),
+                new LinearLayout.LayoutParams(0, WC, 1f));
+        gatePill = text("未读取", 11.5f, YELLOW, false);
+        gatePill.setBackground(round(YELLOW_BG, 100));
+        gatePill.setPadding(dp(11), dp(5), dp(11), dp(5));
+        titleRow.addView(gatePill);
+        card.addView(titleRow, lp(MP, WC));
+
+        // 两行两列：每个宿主一个圆角格子，左边圆形勾选徽标、右边宿主名。
+        // 一行四个太窄会折行，排成 2×2 每格都放得下全名。
+        int n = com.doudi.module.hook.HostGate.REQUIRED.length;
+        gateTiles = new LinearLayout[n];
+        gateBadges = new GateBadge[n];
+        gateLabels = new TextView[n];
+        gateTileBg = new GradientDrawable[n];
+        LinearLayout hostCol = new LinearLayout(this);
+        hostCol.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout hosts = null;
+        for (int i = 0; i < n; i++) {
+            if (i % 2 == 0) {
+                if (i > 0) {
+                    hostCol.addView(gap(dp(8)));
+                }
+                hosts = row();
+                hostCol.addView(hosts, lp(MP, WC));
+            }
+            LinearLayout tile = row();
+            tile.setGravity(Gravity.CENTER_VERTICAL);
+            tile.setPadding(dp(10), dp(9), dp(10), dp(9));
+            gateTileBg[i] = tileBg(CARD_SOFT, LINE);
+            tile.setBackground(gateTileBg[i]);
+
+            GateBadge badge = new GateBadge(this);
+            gateBadges[i] = badge;
+            tile.addView(badge, new LinearLayout.LayoutParams(dp(20), dp(20)));
+            tile.addView(gap(dp(8)));
+
+            TextView label = text(com.doudi.module.hook.HostGate.LABELS[i], 12.5f, SUB, false);
+            label.setSingleLine(true);
+            gateLabels[i] = label;
+            tile.addView(label, new LinearLayout.LayoutParams(0, WC, 1f));
+
+            gateTiles[i] = tile;
+            hosts.addView(tile, weightLp());
+            if (i % 2 == 0 && i + 1 < n) {
+                hosts.addView(gap(dp(8)));
+            }
+        }
+        card.addView(hostCol, top(MP, WC, 12));
+
+        gateHint = text("", 11.5f, SUB, false);
+        gateHint.setLineSpacing(dp(3), 1f);
+        card.addView(gateHint, top(MP, WC, 12));
+
+        TextView recheck = text("重新检测", 12.5f, ACCENT, true);
+        recheck.setGravity(Gravity.CENTER);
+        recheck.setBackground(tileBg(0xFF12242D, 0xFF1E4350));
+        recheck.setPadding(dp(14), dp(9), dp(14), dp(9));
+        recheck.setOnClickListener(v -> {
+            Toast.makeText(this, "正在读取勾选状态…", Toast.LENGTH_SHORT).show();
+            com.doudi.module.ScopeReader.refreshAsync(this, (ok, detail) ->
+                    runOnUiThread(() -> {
+                        applyGate();
+                        Toast.makeText(this,
+                                ok ? "勾选状态已更新" : "读取失败：" + detail,
+                                Toast.LENGTH_SHORT).show();
+                    }));
+        });
+        card.addView(recheck, top(MP, WC, 12));
+        return card;
+    }
+
+    private GradientDrawable tileBg(int fill, int stroke) {
+        GradientDrawable d = round(fill, 12);
+        d.setStroke(dp(1), stroke);
+        return d;
+    }
+
+    /** 把最新的勾选状态刷到卡片上。 */
+    private void applyGate() {
+        if (gateLabels == null || gatePill == null || gateHint == null) {
+            return;
+        }
+        long at = com.doudi.module.hook.HostGate.scopeAt(this);
+        int total = com.doudi.module.hook.HostGate.REQUIRED.length;
+        int pass = 0;
+        boolean douyinOk = false;
+        boolean allOk = true;
+        for (int i = 0; i < gateLabels.length; i++) {
+            String pkg = com.doudi.module.hook.HostGate.REQUIRED[i];
+            boolean ok = at > 0 && com.doudi.module.hook.HostGate.checked(this, pkg);
+            boolean isDouyin = com.doudi.module.DouDiModule.PKG_DOUYIN.equals(pkg);
+            if (ok) {
+                pass++;
+                if (isDouyin) {
+                    douyinOk = true;
+                }
+            } else {
+                allOk = false;
+            }
+            if (at <= 0) {
+                gateBadges[i].setState(GateBadge.UNREAD);
+                gateTileBg[i].setColor(CARD_SOFT);
+                gateTileBg[i].setStroke(dp(1), LINE);
+                gateLabels[i].setTextColor(SUB);
+            } else if (ok) {
+                gateBadges[i].setState(GateBadge.OK);
+                gateTileBg[i].setColor(TILE_OK_BG);
+                gateTileBg[i].setStroke(dp(1), TILE_OK_LINE);
+                gateLabels[i].setTextColor(TXT);
+            } else if (isDouyin) {
+                // 抖音是 APK 里固定的唯一作用域，没勾上说明模块还没在框架里启用 / 刚装未重启
+                gateBadges[i].setState(GateBadge.MISS);
+                gateTileBg[i].setColor(TILE_MISS_BG);
+                gateTileBg[i].setStroke(dp(1), TILE_MISS_LINE);
+                gateLabels[i].setTextColor(TILE_MISS_TXT);
+            } else {
+                // 其余 4 个：未捐赠时本来就不显示，用中性样式表示「待解锁」
+                gateBadges[i].setState(GateBadge.UNREAD);
+                gateTileBg[i].setColor(CARD_SOFT);
+                gateTileBg[i].setStroke(dp(1), LINE);
+                gateLabels[i].setTextColor(SUB);
+            }
+        }
+        if (at <= 0) {
+            gatePill.setText("未读取");
+            gatePill.setTextColor(YELLOW);
+            gatePill.setBackground(round(YELLOW_BG, 100));
+            gateHint.setText("还没读到勾选状态：点下面「重新检测」。"
+                    + "勾选状态由框架服务提供，抖牛模块在框架里启用并勾选宿主后即可读取。");
+        } else if (allOk) {
+            gatePill.setText("已解锁 " + pass + "/" + total);
+            gatePill.setTextColor(ACCENT);
+            gatePill.setBackground(round(ACCENT_BG, 100));
+            gateHint.setText("5 个应用都已由模块固定勾选（用户改不了）。未捐赠时只在抖音显示入口；"
+                    + "捐赠开启全部功能后，其余 4 个应用才会显示抖牛入口。");
+        } else if (douyinOk) {
+            gatePill.setText("已勾选 " + pass + "/" + total);
+            gatePill.setTextColor(ACCENT);
+            gatePill.setBackground(round(ACCENT_BG, 100));
+            gateHint.setText("抖音已启用；其余 4 个应用正常安装后会由模块固定勾选。"
+                    + "未捐赠时其他应用不显示入口，捐赠开启全部功能后才开放。");
+        } else {
+            gatePill.setText("抖音未勾选");
+            gatePill.setTextColor(YELLOW);
+            gatePill.setBackground(round(YELLOW_BG, 100));
+            gateHint.setText("抖音还没进作用域：在 LSPosed 里启用抖牛模块并勾选抖音，"
+                    + "然后重启抖音再回到这里点「重新检测」。");
+        }
+    }
+
+    /** 后台读一遍作用域，读完刷新卡片。 */
+    private void refreshGate() {
+        com.doudi.module.ScopeReader.refreshAsync(this,
+                (ok, detail) -> runOnUiThread(this::applyGate));
     }
 
     /* ------------------------------------------------------------ 快捷两卡 */
@@ -1232,6 +1431,78 @@ public final class ConfigActivity extends Activity {
             }
 
             canvas.restore();
+        }
+    }
+
+    /**
+     * 勾选徽标：圆形底 + 对勾。三种状态 —— 未读取（灰圈）、已勾选（青底对勾）、
+     * 未勾选（琥珀圈叉）。按 24 网格画，缩放到 View 尺寸。
+     */
+    private static final class GateBadge extends View {
+
+        static final int UNREAD = 0;
+        static final int OK = 1;
+        static final int MISS = 2;
+
+        private int state = UNREAD;
+        private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path path = new Path();
+
+        GateBadge(Context ctx) {
+            super(ctx);
+            stroke.setStyle(Paint.Style.STROKE);
+            stroke.setStrokeCap(Paint.Cap.ROUND);
+            stroke.setStrokeJoin(Paint.Join.ROUND);
+        }
+
+        void setState(int s) {
+            if (state != s) {
+                state = s;
+                invalidate();
+            }
+        }
+
+        @Override
+        protected void onDraw(Canvas c) {
+            float w = getWidth();
+            float h = getHeight();
+            if (w <= 0 || h <= 0) {
+                return;
+            }
+            float s = Math.min(w, h) / 24f;
+            c.save();
+            c.translate((w - 24 * s) / 2f, (h - 24 * s) / 2f);
+            c.scale(s, s);
+            if (state == OK) {
+                fill.setColor(ACCENT);
+                c.drawCircle(12f, 12f, 11f, fill);
+                stroke.setColor(BG);
+                stroke.setStrokeWidth(2.8f);
+                path.reset();
+                path.moveTo(6.8f, 12.4f);
+                path.lineTo(10.6f, 16.2f);
+                path.lineTo(17.2f, 8.6f);
+                c.drawPath(path, stroke);
+            } else if (state == MISS) {
+                fill.setColor(YELLOW_BG);
+                c.drawCircle(12f, 12f, 10.2f, fill);
+                stroke.setColor(YELLOW);
+                stroke.setStrokeWidth(2.2f);
+                path.reset();
+                path.moveTo(8.6f, 8.6f);
+                path.lineTo(15.4f, 15.4f);
+                path.moveTo(15.4f, 8.6f);
+                path.lineTo(8.6f, 15.4f);
+                c.drawPath(path, stroke);
+            } else {
+                stroke.setColor(0xFF39434F);
+                stroke.setStrokeWidth(2f);
+                c.drawCircle(12f, 12f, 10.2f, stroke);
+                fill.setColor(0xFF39434F);
+                c.drawCircle(12f, 12f, 3f, fill);
+            }
+            c.restore();
         }
     }
 

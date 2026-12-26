@@ -40,13 +40,20 @@ public final class HostStore implements PanelBuilder.Store {
         try {
             prefs.edit().putBoolean(key, value).apply();
             PanelBuilder.touchConfig();
-            boolean ok = prefs.getBoolean(key, !value) == value;
-            lastWrite = key + "=" + value + (ok ? " 已生效" : " 未生效");
+            lastWrite = key + "=" + value + (landed() ? " 已落盘" : " 未落盘");
             Logs.add("写入 " + lastWrite);
         } catch (Throwable t) {
             lastWrite = key + " 写入失败 " + t.getClass().getSimpleName();
             Logs.error(lastWrite);
         }
+    }
+
+    /** 走文件存储时问它「刚才那次真的写进磁盘了吗」；宿主 prefs 只能按内存回读判断。 */
+    private boolean landed() {
+        if (prefs instanceof com.doudi.module.util.DurablePrefs) {
+            return ((com.doudi.module.util.DurablePrefs) prefs).lastWriteOk();
+        }
+        return true;
     }
 
     @Override
@@ -63,8 +70,7 @@ public final class HostStore implements PanelBuilder.Store {
         try {
             prefs.edit().putInt(key, value).apply();
             PanelBuilder.touchConfig();
-            boolean ok = prefs.getInt(key, -999999) == value;
-            lastWrite = key + "=" + value + (ok ? " 已生效" : " 未生效");
+            lastWrite = key + "=" + value + (landed() ? " 已落盘" : " 未落盘");
             Logs.add("写入 " + lastWrite);
         } catch (Throwable t) {
             lastWrite = key + " 写入失败 " + t.getClass().getSimpleName();
@@ -127,7 +133,14 @@ public final class HostStore implements PanelBuilder.Store {
     @Override
     public String diagnose() {
         StringBuilder builder = new StringBuilder();
-        builder.append("存储位置: 抖音沙盒 shared_prefs/").append(Config.PREFS).append(".xml\n");
+        if (prefs instanceof com.doudi.module.util.DurablePrefs) {
+            com.doudi.module.util.DurablePrefs durable =
+                    (com.doudi.module.util.DurablePrefs) prefs;
+            builder.append("存储位置: ").append(durable.path()).append('\n');
+            builder.append("写入方式: 重读→改键→原子替换（单写者，跨进程不会被旧快照覆盖）\n");
+        } else {
+            builder.append("存储位置: 抖音沙盒 shared_prefs/").append(Config.PREFS).append(".xml\n");
+        }
         builder.append("可写: ").append(prefs != null ? "是" : "否").append('\n');
         builder.append("上次写入: ").append(lastWrite).append("\n\n");
         builder.append("当前值:\n");

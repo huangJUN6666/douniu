@@ -307,6 +307,10 @@ public final class SettingsEntryHook {
     }
 
     private static void injectRow(Activity host, LinearLayout list, Class<?> itemType, int attempt) {
+        // 君臣关系：四个宿主（抖音 / 极速版 / 精选版 / 红果）没全部勾选时不显示抖牛入口。
+        if (!HostGate.allowEntry()) {
+            return;
+        }
         View row = buildRow(host, itemType);
         LinearLayout group = new LinearLayout(host);
         group.setOrientation(LinearLayout.VERTICAL);

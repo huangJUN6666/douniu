@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.content.Context;
 
 import com.doudi.module.Config;
+import com.doudi.module.diag.SelfCheck;
 import com.doudi.module.util.Logs;
 
 import org.luckypray.dexkit.query.FindMethod;
@@ -78,7 +79,12 @@ public final class NoWatermarkSave {
     private NoWatermarkSave() {
     }
 
+    /** 自检运行回执 id */
+    private static final String LIVE_ID = "nowm";
+
     public static void install(XposedModule module, ClassLoader loader, String apkPath) {
+        SelfCheck.watch(LIVE_ID, "无水印保存", "无水印保存",
+                () -> Features.on(Features.NO_WM) && Config.saveNoWatermark(), null);
         if (apkPath != null) {
             apkPathCached = apkPath;
         }
@@ -656,6 +662,7 @@ public final class NoWatermarkSave {
     private static void noteRewrite(String from, String before, String after) {
         rewriteCount++;
         lastRewrite = brief(after);
+        SelfCheck.hit(LIVE_ID, "已改写下载地址（" + from + "）");
         boolean log;
         synchronized (LOGGED) {
             log = LOGGED.size() < 60 && LOGGED.add(brief(before));

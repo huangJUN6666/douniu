@@ -67,6 +67,11 @@ public final class PanelCmd {
                     if (intent == null || !ACTION.equals(intent.getAction())) {
                         return;
                     }
+                    // 君臣关系：四个宿主没全部勾选时不弹面板。
+                    if (!HostGate.allowEntry()) {
+                        Logs.add("面板直达：勾选未齐（缺 " + HostGate.missingLabels() + "），已拦截");
+                        return;
+                    }
                     // 模块 App 在宿主冷启动期间会连发几条，这里只认第一条
                     if (System.currentTimeMillis() - sOpenedAt < 6000L) {
                         return;

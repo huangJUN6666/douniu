@@ -165,6 +165,10 @@ public final class ShareSaveBypass {
 
     private static void arm(View view) {
         try {
+            // 模块自己面板里的 RecyclerView 不用管：整棵树都要跳过
+            if (inPanel(view)) {
+                return;
+            }
             Activity activity = activityOf(view.getContext());
             if (activity != null) {
                 // ★ 2026-12-13 极速版实测：面板底部那一行本身就是 RecyclerView，
@@ -182,10 +186,30 @@ public final class ShareSaveBypass {
         }
     }
 
+    /** 这个 View 是不是在模块自己的面板窗口里（面板根或其子节点）。 */
+    private static boolean inPanel(View view) {
+        View panel = com.doudi.module.ui.PanelBuilder.panelRoot();
+        if (panel == null || view == null) {
+            return false;
+        }
+        View current = view;
+        for (int i = 0; i < 64 && current != null; i++) {
+            if (current == panel) {
+                return true;
+            }
+            android.view.ViewParent parent = current.getParent();
+            current = parent instanceof View ? (View) parent : null;
+        }
+        return false;
+    }
+
     /** 只在指定窗口根里找并接管；找不到返回 false，交给全进程窗口通道。 */
     private static boolean syncOn(Activity activity, ViewGroup root) {
         try {
             if (!Config.saveNoWatermark()) {
+                return false;
+            }
+            if (inPanel(root)) {
                 return false;
             }
             View found = findSaveItem(root);
@@ -746,6 +770,12 @@ public final class ShareSaveBypass {
             if (view == null) {
                 continue;
             }
+            // 模块自己的面板（独立 Dialog 窗口）里全是说明文字和开关，绝不接管：
+            // 之前把「会话表情包保存」那行描述（含「保存」「相册」）当成了分享面板的
+            // 保存项，盖上一层透明层，用户点开关实际触发的是「无水印保存」。
+            if (view == com.doudi.module.ui.PanelBuilder.panelRoot()) {
+                continue;
+            }
             if (!OVERLAY_TAG.equals(view.getTag()) && isSaveLabel(view)) {
                 return view;
             }
@@ -772,10 +802,22 @@ public final class ShareSaveBypass {
                 return true;
             }
         }
-        // 兜底：新版可能叫「保存到本地」「保存视频到相册」之类，只认关键词组合。
-        return text.contains("保存")
-                && (text.contains("本地") || text.contains("相册") || text.contains("视频")
-                || text.contains("图片"));
+        // 兜底：新版可能叫「保存到本地」「保存视频到相册」之类。
+        //
+        // 必须是「短标签 + 以保存开头」：真正的分享面板项就 2~8 个字、都是「保存…」。
+        // 以前只看 contains("保存") + 关键词，把面板里的功能说明
+        // （「…菜单里出现「保存表情」，可存到相册」）、提示语
+        // （「正在保存 1 张图片…」「发布成功后将保存内容至本地」）全当成保存项接管了。
+        if (text.length() > 8 || !text.startsWith("保存")) {
+            return false;
+        }
+        if (text.contains("…") || text.contains("...") || text.contains("，")
+                || text.contains(",") || text.contains("。") || text.contains("「")
+                || text.contains("“") || text.contains("\"")) {
+            return false;
+        }
+        return text.contains("本地") || text.contains("相册") || text.contains("视频")
+                || text.contains("图片");
     }
 
     private static String labelOf(View view) {

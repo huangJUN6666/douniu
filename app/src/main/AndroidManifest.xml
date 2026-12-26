@@ -2,6 +2,12 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
 
     <!--
         模块 App → 宿主进程的「弹出面板」通道：接收器在抖音进程里按这条 signature 级权限注册，
@@ -21,6 +27,8 @@
         <package android:name="com.ss.android.ugc.aweme" />
         <package android:name="com.ss.android.ugc.aweme.lite" />
         <package android:name="com.ss.android.ugc.live" />
+        <package android:name="com.ss.android.yumme.video" />
+        <package android:name="com.phoenix.read" />
         <!-- 设置页「关于 → 交流群组」要拉起浏览器打开 t.me 链接；
              Android 11+ 不声明就查不到能处理 http/https 的 App，点了没反应 -->
         <intent>
@@ -41,9 +49,25 @@
         android:supportsRtl="true"
         android:theme="@android:style/Theme.DeviceDefault.Light">
 
+        <!-- 只给模块 App 自己用（面板改配置走独立 JSON 文件，不再经过这里）。
+             关闭 exported：任何第三方 App / adb 都访问不到；即使哪天被误开，
+             call() 里还会校验调用方包名并拦截敏感键。 -->
         <provider
             android:name=".ConfigProvider"
             android:authorities="com.doudi.module.config"
+            android:exported="false" />
+
+        <!--
+            libxposed 框架服务的接入点：模块 App 进程起来时，框架会往
+            content://<包名>.XposedService 调 SendBinder，把服务 binder 交给
+            io.github.libxposed.service.XposedProvider，模块 App 再通过
+            XposedServiceHelper 拿到 XposedService —— 用它的 getScope() 读
+            「作用域勾选了哪些宿主」，并写远程 prefs 给宿主进程判定抖牛入口。
+            （service AAR 的清单里本来是自动声明的，这里用本地 jar 所以手写一份。）
+        -->
+        <provider
+            android:name="io.github.libxposed.service.XposedProvider"
+            android:authorities="${applicationId}.XposedService"
             android:exported="true" />
 
         <!-- 抖音进程里的模块靠这条广播把「我起来了」告诉模块 App -->
@@ -52,27 +76,56 @@
             android:exported="true">
             <intent-filter>
                 <action android:name="com.doudi.module.ALIVE" />
+                <!-- 宿主请求刷新「勾选校验」：读一遍框架作用域，写进远程 prefs -->
+                <action android:name="com.doudi.module.SCOPE_REFRESH" />
+                <!-- 宿主（面板）同步 VIP 状态与资料，供其他宿主读取 -->
+                <action android:name="com.doudi.module.VIP_SYNC" />
+                <!-- 宿主（面板）请求解锁其他 4 个应用的作用域 -->
+                <action android:name="com.doudi.module.UNLOCK_EXTRA" />
             </intent-filter>
         </receiver>
 
         <!--
-            「系统级点击」执行端：抖音里的钩子发广播过来，这里以模块自己的 uid 跑
-            su -c input tap。root 只给模块，宿主抖音依旧拿不到 —— 详见 TapReceiver 注释。
-            必须 exported：发送方是抖音进程，不是本 App。
+            「系统级点击」执行端（原 TapReceiver 广播入口）已整体下线：
+            广播 action 任何 App 都能发，等于把 root 命令入口暴露给全手机。
+            现在系统级点击只走 root 守护进程的文件通道（/data/adb/service.d/doudi_tapd.sh），
+            模块不再注册任何可被外部调用的 root 执行入口。
         -->
-        <receiver
-            android:name=".TapReceiver"
-            android:exported="true">
-            <intent-filter>
-                <action android:name="com.doudi.module.TAP" />
-            </intent-filter>
-        </receiver>
 
         <activity
             android:name=".ui.ConfigActivity"
             android:exported="true"
             android:label="@string/app_name"
             android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar" />
+
+        <!-- IP 属地定位：由抖音面板「其他功能 → IP 属地定位」拉起 -->
+        <activity
+            android:name=".ui.VpnActivity"
+            android:exported="true"
+            android:label="IP 属地定位"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar" />
+
+        <!-- 扫码导入订阅：相机预览 + ZXing 解二维码 -->
+        <activity
+            android:name=".ui.ScanActivity"
+            android:exported="false"
+            android:label="扫码导入"
+            android:screenOrientation="portrait"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar" />
+
+        <!-- 分应用 VPN 隧道：只接管抖音流量，底层 hev-socks5-tunnel -->
+        <service
+            android:name=".vpn.DouDiVpnService"
+            android:exported="false"
+            android:permission="android.permission.BIND_VPN_SERVICE"
+            android:foregroundServiceType="specialUse">
+            <intent-filter>
+                <action android:name="android.net.VpnService" />
+            </intent-filter>
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Per-app SOCKS5 VPN tunnel to route host app traffic through a chosen egress node" />
+        </service>
 
         <!--
             桌面入口单独做成 alias。

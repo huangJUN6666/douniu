@@ -3675,25 +3675,13 @@ public final class FatFishHook {
      * 收键盘这类事只有系统注入才认，进程内怎么调都不动。
      */
     private static boolean rootKeyViaApp(final int keyCode) {
-        // 先走文件通道（root 守护进程），广播在 ColorOS 上会被 proxyed（实测丢）。
+        // 只走文件通道（root 守护进程）。原 TAP 广播兜底已下线：
+        // 广播 action 任何 App 都能发，等于把 root 执行入口暴露给全手机。
         if (systemCmd("key " + keyCode)) {
             Logs.add("调试：已请守护进程发系统级按键 " + keyCode);
             return true;
         }
-        Activity activity = sCurrent;
-        if (activity == null) {
-            return false;
-        }
-        try {
-            android.content.Intent it = new android.content.Intent("com.doudi.module.TAP");
-            it.setPackage("com.doudi.module");
-            it.putExtra("cmd", "input keyevent " + keyCode);
-            activity.sendBroadcast(it);
-            Logs.add("调试：已请模块派发系统级按键 " + keyCode);
-            return true;
-        } catch (Throwable t) {
-            return false;
-        }
+        return false;
     }
 
     /** 往窗口派发一次 BACK：先被输入法吃掉就只收键盘，否则才走页面返回。 */
@@ -6071,32 +6059,16 @@ public final class FatFishHook {
     /**
      * 系统级点击的投递口。
      *
-     * <p>2026-12-08 实测：ColorOS 把发给模块 App 的广播标成
-     * {@code should be proxyed}（日志原文），排队甚至直接丢，
-     * 于是「请求系统级点击」永远是空动作 —— 发送键、输入栏全都点不动。
-     *
-     * <p>现在改走**文件**：root 守护进程（/data/adb/service.d/doudi_tapd.sh）
-     * 每 0.12 秒读一次这个文件，读到就执行 {@code input tap}。
-     * 写文件不经过任何广播/服务限制，实测稳定。广播仍然留着做兜底。
+     * <p>2026-12-13 起只走**文件**（root 守护进程 /data/adb/service.d/doudi_tapd.sh），
+     * 原 TAP 广播兜底已整体下线：广播 action 任何 App 都能发，等于把 root 执行入口
+     * 暴露给全手机；而 ColorOS 上广播本来就会被 proxyed / 丢弃，删掉没有功能损失。
      */
     private static boolean rootTapViaApp(final Activity activity, final float x, final float y) {
         if (systemTap(x, y)) {
             return true;
         }
-        if (activity == null) {
-            return false;
-        }
-        try {
-            android.content.Intent it = new android.content.Intent("com.doudi.module.TAP");
-            it.setPackage("com.doudi.module");
-            it.putExtra("cmd", "input tap " + Math.round(x) + " " + Math.round(y));
-            activity.sendBroadcast(it);
-            Logs.add("调试：已请模块做系统级点击 (" + Math.round(x) + "," + Math.round(y) + ")");
-            return true;
-        } catch (Throwable t) {
-            Logs.add("调试：请求系统级点击失败 " + t.getClass().getSimpleName());
-            return false;
-        }
+        Logs.add("调试：点击通道不可用（广播兜底已下线）");
+        return false;
     }
 
     /** 守护进程要读的命令文件（广播不通之后的唯一可靠通道）。 */

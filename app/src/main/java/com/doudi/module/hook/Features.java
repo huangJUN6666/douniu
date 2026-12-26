@@ -76,6 +76,16 @@ public final class Features {
     public static final String ADBLOCK = "adblock";
     /** 短剧去广告：播放页贴片 + 激励视频，信息流卡片复用内容过滤的取数通道 */
     public static final String DRAMA_AD = "dramaad";
+    /** 红果去广告（仅红果宿主） */
+    public static final String HG_AD = "hgad";
+    /** 红果沉浸式播放（仅红果宿主） */
+    public static final String HG_IMM = "hgimm";
+    /** 抖音主题：底栏换肤、毛玻璃底、界面强调色替换 */
+    public static final String THEME = "dytheme";
+    /** 固定清晰度：视频模型层把目标画质排到候选首位 */
+    public static final String QUALITY = "quality";
+    /** 虚拟定位（位置定位）：替换宿主读到的经纬度与所在城市，可选地址/城市/区县 */
+    public static final String LOCATION = "fakeloc";
 
     /** 所有 id，按安装顺序排列 —— 面板和测试脚本都从这里取，避免两边写不一样。 */
     public static final String[] ALL = {
@@ -83,6 +93,7 @@ public final class Features {
             AUTOSCROLL, ADMODE, COIN, FATFISH, BALANCE,
             DICE, VIDEO, FILTER, VOICE,
             COMMENT_SAVE, NO_WM, SHARE, ADBLOCK, DRAMA_AD,
+            HG_AD, HG_IMM, THEME, QUALITY, LOCATION,
     };
 
     // ---------- 诊断减项（只用于排查，不是功能） ----------

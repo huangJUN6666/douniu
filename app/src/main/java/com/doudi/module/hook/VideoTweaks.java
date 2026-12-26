@@ -14,6 +14,7 @@ import android.widget.PopupWindow;
 import android.widget.TextView;
 
 import com.doudi.module.Config;
+import com.doudi.module.diag.SelfCheck;
 import com.doudi.module.util.Logs;
 
 import java.lang.reflect.Field;
@@ -170,11 +171,21 @@ public final class VideoTweaks {
     private VideoTweaks() {
     }
 
+    /** 自检运行回执 id */
+    private static final String LIVE_ID = "video";
+
+    /** 沉浸播放或发布时间浮层任一开着，都算视频页增强在用。 */
+    private static boolean anyTweakOn() {
+        return Features.on(Features.VIDEO)
+                && (Config.bool(KEY_IMMERSIVE, false) || Config.bool(KEY_PUBINFO, false));
+    }
+
     public static void install(XposedModule module) {
         if (installed) {
             return;
         }
         installed = true;
+        SelfCheck.watch(LIVE_ID, "视频页增强", "视频页增强", VideoTweaks::anyTweakOn, null);
         handler = new Handler(Looper.getMainLooper());
         handler.postDelayed(new Runnable() {
             @Override
@@ -410,6 +421,7 @@ public final class VideoTweaks {
         long now = System.currentTimeMillis();
         if (now - sLastImmersiveLog > 60000L) {
             sLastImmersiveLog = now;
+            SelfCheck.hit(LIVE_ID, "沉浸已隐藏状态栏");
             Logs.add("沉浸：已隐藏状态栏（页=" + activity.getClass().getSimpleName() + "）");
         }
     }
@@ -2251,6 +2263,7 @@ public final class VideoTweaks {
                     left, top);
             popup = win;
             overlayText = tv;
+            SelfCheck.hit(LIVE_ID, "发布时间浮层已挂上");
             Logs.add("发布时间浮层：已挂上 屏宽=" + screenW + " 左=" + left + " 上=" + top);
         } catch (Throwable t) {
             Logs.error("发布时间浮层挂载失败 " + t.getClass().getSimpleName());

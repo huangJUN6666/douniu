@@ -9,6 +9,7 @@ import android.view.View;
 import android.view.ViewGroup;
 
 import com.doudi.module.Config;
+import com.doudi.module.diag.SelfCheck;
 import com.doudi.module.util.Logs;
 
 import java.lang.ref.WeakReference;
@@ -154,10 +155,27 @@ public final class FeedFilter {
     private static String judgedResult;
     private static long judgedSettings = -1L;
 
+    /** 自检运行回执 id */
+    private static final String LIVE_ID = "filter";
+
     private FeedFilter() {
     }
 
+    /** 只要有任意一条过滤条件开着，就算这个功能在用。 */
+    private static boolean anyFilterOn() {
+        if (!Features.on(Features.FILTER)) {
+            return false;
+        }
+        return Config.bool(Config.KEY_SKIP_AD, false)
+                || Config.bool(Config.KEY_SKIP_IMAGE, false)
+                || Config.bool(Config.KEY_SKIP_LIVE, false)
+                || !Config.filterWords().isEmpty()
+                || !Config.filterAuthors().isEmpty()
+                || Config.filterMinLike() > 0;
+    }
+
     public static void install(XposedModule module, ClassLoader classLoader) {
+        SelfCheck.watch(LIVE_ID, "内容过滤", "内容过滤", FeedFilter::anyFilterOn, null);
         // 先认翻页器：面板字段是按"类型是不是翻页器"来找的，顺序反了会找不到。
         resolvePager(classLoader);
         resolvePanel(classLoader);
@@ -167,7 +185,13 @@ public final class FeedFilter {
         sInstalled = true;
         if (panelClass == null && pagerClass == null) {
             Logs.add("内容过滤：未找到信息流容器，本版可能改了类名");
+            SelfCheck.issue(LIVE_ID, "未找到信息流容器（面板/翻页器），本版类名可能已变化");
         } else {
+            if (pagerClass == null && currentAwemeMethod == null) {
+                SelfCheck.issue(LIVE_ID, "找到面板但既没有当前作品方法也没有翻页器，过滤无法判定");
+            } else {
+                SelfCheck.clearIssue(LIVE_ID);
+            }
             Logs.add("内容过滤：就绪 面板=" + (panelClass != null ? "有" : "无")
                     + " 当前作品方法=" + (currentAwemeMethod != null ? currentAwemeMethod.getName() : "无")
                     + " 翻页器=" + (pagerClass != null ? pagerClass.getSimpleName() : "无"));
@@ -1155,6 +1179,7 @@ public final class FeedFilter {
         // 看门狗：手势没走完也要把状态放开，否则之后再也不跳了。
         decor.postDelayed(() -> swipeRunning = false, 1_600L);
 
+        SelfCheck.hit(LIVE_ID, "最近跳过" + kind + (aid.isEmpty() ? "" : " " + aid));
         Logs.add("内容过滤：跳过" + kind
                 + (aid.isEmpty() ? "" : " " + aid)
                 + "（手势发给 " + view.getClass().getSimpleName() + "）");
